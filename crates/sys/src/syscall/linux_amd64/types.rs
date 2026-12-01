@@ -1573,3 +1573,25 @@ impl Default for Utsname {
 /// Go's unexported `_Socklen`.
 pub type Socklen = u32;
 
+/// Go's unexported `pollFd`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct pollFd {
+    /// `pollFd.Fd`.
+    pub fd: i32,
+    /// `pollFd.Events`.
+    pub events: i16,
+    /// `pollFd.Revents`.
+    pub revents: i16,
+}
+
+impl Default for pollFd {
+    fn default() -> pollFd {
+        pollFd {
+            fd: 0,
+            events: 0,
+            revents: 0,
+        }
+    }
+}
+

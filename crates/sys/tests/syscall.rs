@@ -25,8 +25,8 @@ fn os(s: &str) -> OsString {
 fn errno_methods() {
     assert_eq!(sc::ENOENT.error(), "no such file or directory");
     assert_eq!(Errno(9999).error(), "errno 9999");
-    // The package mirrors linux/amd64 on every host, whose table stops at 132.
-    assert_eq!(Errno(133).error(), "errno 133");
+    // Past the end of every target's table (linux/arm64's stops at 133).
+    assert_eq!(Errno(134).error(), "errno 134");
     assert_eq!(
         format!("{}", sc::EAGAIN),
         "resource temporarily unavailable"
@@ -47,7 +47,11 @@ fn errno_methods() {
     assert!(sc::EAGAIN.timeout() && sc::EWOULDBLOCK.timeout() && sc::ETIMEDOUT.timeout());
     assert!(!sc::EINTR.timeout());
     assert_eq!(sc::EWOULDBLOCK, sc::EAGAIN);
+    // Linux numbers the two alike; Darwin does not.
+    #[cfg(target_os = "linux")]
     assert_eq!(sc::ENOTSUP, sc::EOPNOTSUPP);
+    #[cfg(target_os = "macos")]
+    assert_eq!((sc::ENOTSUP, sc::EOPNOTSUPP), (Errno(45), Errno(102)));
 }
 
 #[test]
@@ -188,18 +192,32 @@ fn wait_status() {
     assert_eq!(killed.exit_status(), -1);
     let dumped = sc::WaitStatus(11 | 0x80);
     assert!(dumped.core_dump() && dumped.signaled());
-    let stopped = sc::WaitStatus(0x7f | (19 << 8));
-    assert!(stopped.stopped() && !stopped.signaled());
-    assert_eq!(stopped.stop_signal(), sc::SIGSTOP);
+    let stopped = sc::WaitStatus(0x7f | ((sc::SIGTSTP.0 as u32) << 8));
+    assert!(stopped.stopped() && !stopped.signaled() && !stopped.continued());
+    assert_eq!(stopped.stop_signal(), sc::SIGTSTP);
     assert_eq!(stopped.trap_cause(), -1);
-    assert!(sc::WaitStatus(0xffff).continued());
-    let trap = sc::WaitStatus(0x7f | (5 << 8) | (3 << 16));
-    assert_eq!(trap.stop_signal(), sc::SIGTRAP);
-    assert_eq!(trap.trap_cause(), 3);
+    #[cfg(target_os = "linux")]
+    {
+        assert!(sc::WaitStatus(0xffff).continued());
+        let trap = sc::WaitStatus(0x7f | (5 << 8) | (3 << 16));
+        assert_eq!(trap.stop_signal(), sc::SIGTRAP);
+        assert_eq!(trap.trap_cause(), 3);
+    }
+    // syscall_bsd.go: a stop by SIGSTOP reads as continued, and there are no
+    // trap causes.
+    #[cfg(target_os = "macos")]
+    {
+        let cont = sc::WaitStatus(0x7f | ((sc::SIGSTOP.0 as u32) << 8));
+        assert!(cont.continued() && !cont.stopped());
+        assert_eq!(cont.stop_signal(), Signal(-1));
+        let exited = sc::WaitStatus(0x1234 << 8);
+        assert_eq!(exited.exit_status(), 0x1234);
+    }
 }
 
 // ---- socket addresses ----------------------------------------------------------------------------
 
+#[cfg(target_os = "linux")]
 #[test]
 fn sockaddr_encoding() {
     use sc::Sockaddr;
@@ -321,6 +339,7 @@ fn sockaddr_encoding() {
 
 // ---- control messages --------------------------------------------------------------------------
 
+#[cfg(target_os = "linux")]
 #[test]
 fn cmsg_sizes() {
     assert_eq!(sc::cmsg_len(0), 16);
@@ -331,6 +350,7 @@ fn cmsg_sizes() {
     assert_eq!(sc::cmsg_space(9), 32);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn unix_rights_round_trip() {
     let b = sc::unix_rights(&[3, 4, 5]);
@@ -357,6 +377,7 @@ fn unix_rights_round_trip() {
     assert_eq!(sc::parse_socket_control_message(&[0; 8]).unwrap(), vec![]);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn unix_credentials_round_trip() {
     let cred = sc::Ucred {
@@ -379,6 +400,7 @@ fn unix_credentials_round_trip() {
 
 // ---- netlink ---------------------------------------------------------------------------------------
 
+#[cfg(target_os = "linux")]
 fn nl_message(typ: u16, seq: u32, pid: u32, payload: &[u8]) -> Vec<u8> {
     let len = 16 + payload.len();
     let mut b = Vec::new();
@@ -394,6 +416,7 @@ fn nl_message(typ: u16, seq: u32, pid: u32, payload: &[u8]) -> Vec<u8> {
     b
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn parse_netlink_messages() {
     let mut buf = nl_message(sc::RTM_NEWADDR as u16, 1, 42, &[1, 2, 3, 4, 5]);
@@ -414,6 +437,7 @@ fn parse_netlink_messages() {
     assert_eq!(sc::parse_netlink_message(&[0; 8]).unwrap(), vec![]);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn parse_netlink_route_attrs() {
     // An ifaddrmsg (8 bytes) followed by two attributes, the first padded.
@@ -448,12 +472,19 @@ fn struct_methods() {
     let mut c = sc::Cmsghdr::default();
     c.set_len(16);
     assert_eq!(c.len, 16);
-    let mut regs = sc::PtraceRegs::default();
-    regs.set_pc(0xdead);
-    assert_eq!(regs.pc(), 0xdead);
-    assert_eq!(regs.rip, 0xdead);
+    #[cfg(target_os = "linux")]
+    {
+        let mut regs = sc::PtraceRegs::default();
+        regs.set_pc(0xdead);
+        assert_eq!(regs.pc(), 0xdead);
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(regs.rip, 0xdead);
+        #[cfg(target_arch = "aarch64")]
+        assert_eq!(regs.pc, 0xdead);
+    }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn lsf_helpers() {
     let s = sc::lsf_stmt(sc::BPF_LD | sc::BPF_W | sc::BPF_ABS, 12);
@@ -483,7 +514,10 @@ fn umask_round_trip() {
 fn pipe_read_write() {
     let mut p = [0isize; 2];
     assert_eq!(sc::pipe(&mut [0isize; 3]), Err(sc::EINVAL));
+    #[cfg(target_os = "linux")]
     sc::pipe2(&mut p, sc::O_CLOEXEC).unwrap();
+    #[cfg(target_os = "macos")]
+    sc::pipe(&mut p).unwrap();
     assert_eq!(sc::write(p[1], b"hello").unwrap(), 5);
     let mut buf = [0u8; 16];
     let n = sc::read(p[0], &mut buf).unwrap();
@@ -629,7 +663,9 @@ fn fork_exec_session_and_group() {
         ),
     ] {
         let mut p = [0isize; 2];
-        sc::pipe2(&mut p, sc::O_CLOEXEC).unwrap();
+        sc::pipe(&mut p).unwrap();
+        sc::close_on_exec(p[0]);
+        sc::close_on_exec(p[1]);
         let a = sc::ProcAttr {
             env: vec!["PATH=/usr/bin:/bin".into()],
             files: vec![p[0] as usize, 1, 2],
@@ -688,7 +724,10 @@ fn wait4_without_children_is_echild() {
     );
 }
 
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(all(
+    target_os = "linux",
+    not(any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 #[test]
 fn unsupported_calls_fail_with_enosys() {
     assert_eq!(sc::open("/", sc::O_RDONLY, 0), Err(sc::ENOSYS));
@@ -698,9 +737,12 @@ fn unsupported_calls_fail_with_enosys() {
     assert_eq!(sc::uname(&mut u), Err(sc::ENOSYS));
 }
 
-// ---- linux/x86_64: real system calls -------------------------------------------------------------------
+// ---- Linux: real system calls -------------------------------------------------------------------
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 mod linux {
     use super::*;
 
@@ -1103,6 +1145,8 @@ mod linux {
         sc::setreuid(-1, uid).unwrap_or(());
     }
 
+    // ffi/spawn.rs implements these SysProcAttr fields on linux/x86_64 only.
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn fork_exec_credential_and_chroot_errors() {
         let a = sc::ProcAttr {
@@ -1139,6 +1183,8 @@ mod linux {
         }
     }
 
+    // ffi/spawn.rs implements these SysProcAttr fields on linux/x86_64 only.
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn fork_exec_unshare_flags_fail_or_work() {
         // Namespaces may be forbidden in the sandbox: EPERM/EINVAL/ENOSPC are
@@ -1169,6 +1215,8 @@ mod linux {
         }
     }
 
+    // ffi/spawn.rs implements these SysProcAttr fields on linux/x86_64 only.
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn fork_exec_user_namespace_maps() {
         // Clone into a new user namespace and map our identity to root there;
@@ -1253,5 +1301,89 @@ mod linux {
             }
         }
         assert!(ws.exited(), "status {ws:?}");
+    }
+}
+
+// ---- macOS: real libSystem calls ---------------------------------------------------------------
+
+#[cfg(target_os = "macos")]
+mod darwin {
+    use super::*;
+
+    fn cstr(b: &[i8]) -> String {
+        b.iter()
+            .take_while(|&&c| c != 0)
+            .map(|&c| c as u8 as char)
+            .collect()
+    }
+
+    #[test]
+    fn statfs_reports_the_volume() {
+        let mut st = sc::Statfs_t::default();
+        sc::statfs("/", &mut st).unwrap();
+        assert!(
+            st.bsize > 0 && st.blocks > 0 && st.bavail <= st.blocks,
+            "{st:?}"
+        );
+        assert_eq!(cstr(&st.mntonname), "/");
+        assert!(!cstr(&st.fstypename).is_empty());
+        let mut fst = sc::Statfs_t::default();
+        let fd = sc::open("/", sc::O_RDONLY, 0).unwrap();
+        sc::fstatfs(fd, &mut fst).unwrap();
+        sc::close(fd).unwrap();
+        assert_eq!(
+            (fst.fsid, fst.type_, fst.bsize),
+            (st.fsid, st.type_, st.bsize)
+        );
+        assert_eq!(sc::statfs("/nonexistent/path", &mut st), Err(sc::ENOENT));
+        assert_eq!(sc::statfs("a\0", &mut st), Err(sc::EINVAL));
+    }
+
+    #[test]
+    fn getrusage_counts_this_process() {
+        let mut ru = sc::Rusage::default();
+        sc::getrusage(sc::RUSAGE_SELF, &mut ru).unwrap();
+        // Darwin reports the peak resident set size in bytes.
+        assert!(ru.maxrss > 1 << 20, "{ru:?}");
+        assert!(ru.utime.sec > 0 || ru.utime.usec > 0);
+        assert_eq!(sc::getrusage(12345, &mut ru), Err(sc::EINVAL));
+    }
+
+    #[test]
+    fn file_round_trip() {
+        let dir = std::env::temp_dir().join(format!("syscall-darwin-{}", std::process::id()));
+        let d = dir.to_str().unwrap();
+        sc::mkdir(d, 0o755).unwrap();
+        assert_eq!(sc::mkdir(d, 0o755), Err(sc::EEXIST));
+        let path = format!("{d}/f");
+        let fd = sc::open(&path, sc::O_CREAT | sc::O_RDWR | sc::O_CLOEXEC, 0o644).unwrap();
+        assert_eq!(sc::write(fd, b"0123456789").unwrap(), 10);
+        assert_eq!(sc::pwrite(fd, b"AB", 2).unwrap(), 2);
+        assert_eq!(sc::seek(fd, 0, 0).unwrap(), 0);
+        let mut buf = [0u8; 16];
+        assert_eq!(sc::read(fd, &mut buf).unwrap(), 10);
+        assert_eq!(&buf[..10], b"01AB456789");
+        assert_eq!(sc::pread(fd, &mut buf[..3], 7).unwrap(), 3);
+        assert_eq!(&buf[..3], b"789");
+        let mut st = sc::Stat_t::default();
+        sc::fstat(fd, &mut st).unwrap();
+        assert_eq!((st.size, st.mode as u32 & 0o777), (10, 0o644));
+        let mut lst = sc::Stat_t::default();
+        sc::stat(&path, &mut lst).unwrap();
+        assert_eq!((lst.ino, lst.dev), (st.ino, st.dev));
+        sc::close(fd).unwrap();
+        assert_eq!(sc::close(fd), Err(sc::EBADF));
+        sc::unlink(&path).unwrap();
+        sc::rmdir(d).unwrap();
+        assert_eq!(sc::stat(&path, &mut st), Err(sc::ENOENT));
+    }
+
+    #[test]
+    fn kill_and_limits() {
+        sc::kill(sc::getpid(), Signal(0)).unwrap();
+        assert_eq!(sc::kill(-0x3fff_fffe, sc::SIGKILL), Err(sc::ESRCH));
+        let mut lim = sc::Rlimit::default();
+        sc::getrlimit(sc::RLIMIT_NOFILE, &mut lim).unwrap();
+        assert!(lim.cur > 0 && lim.cur <= lim.max);
     }
 }

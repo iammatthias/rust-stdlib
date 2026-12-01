@@ -32,6 +32,16 @@ the crate graph.
   has no native gate run. Windows does not build: `os` is Unix-only, and
   `net::http::cgi` and the backends depend on it, so a Windows port starts
   with `os`.
+- **`syscall` per target.** The generated layer (constants, layouts, every
+  zsyscall wrapper) follows Go for linux/amd64, linux/arm64, darwin/arm64 and
+  darwin/amd64, and the scoreboard maps linux/amd64's surface. On macOS only
+  `Wait4`, `Pipe`, `Kill` and the `WaitStatus` methods of Go's hand-written
+  `syscall_bsd.go` and `syscall_darwin.go` are ported. Its socket and sockaddr
+  helpers, routing messages, `Getwd`, `Getgroups`/`Setgroups`, `Mmap`,
+  `Sysctl` and Darwin's `SysProcAttr` fields are not yet. The Linux-only
+  `SysProcAttr` fields (namespaces, credentials, cgroups, ptrace) run on
+  linux/x86_64 only. darwin/amd64 is generated and compiles but has no native
+  run.
 - **Timing-sensitive checks.** Some differentials depend on scheduling or host
   state (macOS socket buffer autotuning, VM network interfaces, clocks). They
   resample or wait on events, which makes failures rare rather than
