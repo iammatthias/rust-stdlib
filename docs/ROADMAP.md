@@ -40,8 +40,8 @@ the crate graph.
   helpers, routing messages, `Getwd`, `Getgroups`/`Setgroups`, `Mmap`,
   `Sysctl` and Darwin's `SysProcAttr` fields are not yet. The Linux-only
   `SysProcAttr` fields (namespaces, credentials, cgroups, ptrace) run on
-  linux/x86_64 only. darwin/amd64 is generated and compiles but has no native
-  run.
+  linux/x86_64 only. darwin/amd64 has run only under Rosetta 2 on an arm64
+  Mac, where its tables, Statfs/Getrusage and the sys tests match Go.
 - **Timing-sensitive checks.** Some differentials depend on scheduling or host
   state (macOS socket buffer autotuning, VM network interfaces, clocks). They
   resample or wait on events, which makes failures rare rather than
