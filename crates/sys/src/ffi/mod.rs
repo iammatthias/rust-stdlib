@@ -30,6 +30,11 @@ supported! {
     pub mod spawn;
     pub mod syscall;
     pub mod user;
+    #[cfg(target_os = "macos")]
+    #[cfg_attr(target_arch = "aarch64", path = "zlibc_darwin_arm64.rs")]
+    #[cfg_attr(target_arch = "x86_64", path = "zlibc_darwin_amd64.rs")]
+    #[rustfmt::skip]
+    pub mod zlibc;
     mod ifaddrs;
     mod proc;
     mod sock;

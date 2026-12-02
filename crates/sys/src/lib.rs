@@ -25,6 +25,10 @@ macro_rules! supported {
 mod api_surface;
 pub mod errno;
 mod errno_table;
+// On macOS the generated libSystem bindings (ffi/zlibc_*) declare some
+// functions that other ffi modules also declare, with machine words where those
+// have typed pointers; both pass the same way on 64-bit targets.
+#[cfg_attr(target_os = "macos", allow(clashing_extern_declarations))]
 #[allow(unsafe_code)]
 mod ffi;
 pub mod net;

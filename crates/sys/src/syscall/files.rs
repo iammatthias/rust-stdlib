@@ -16,35 +16,6 @@ const AT_SYMLINK_NOFOLLOW: isize = 0x100;
 const AT_EACCESS: isize = 0x200;
 const AT_EMPTY_PATH: isize = 0x1000;
 
-// ---- plain I/O ----------------------------------------------------------------
-
-/// `syscall.Read`.
-pub fn read(fd: isize, p: &mut [u8]) -> Result<isize, Errno> {
-    z::read(fd, p)
-}
-
-/// `syscall.Write`.
-pub fn write(fd: isize, p: &[u8]) -> Result<isize, Errno> {
-    z::write(fd, p)
-}
-
-/// `syscall.Pread`.
-pub fn pread(fd: isize, p: &mut [u8], offset: i64) -> Result<isize, Errno> {
-    z::pread(fd, p, offset)
-}
-
-/// `syscall.Pwrite`.
-pub fn pwrite(fd: isize, p: &[u8], offset: i64) -> Result<isize, Errno> {
-    z::pwrite(fd, p, offset)
-}
-
-/// `syscall.Stdin`, `Stdout` and `Stderr`.
-pub const STDIN: isize = 0;
-/// `syscall.Stdout`.
-pub const STDOUT: isize = 1;
-/// `syscall.Stderr`.
-pub const STDERR: isize = 2;
-
 // ---- paths -------------------------------------------------------------------
 
 /// `syscall.Access`.
@@ -265,7 +236,10 @@ pub fn utimes(path: &str, tv: &[Timeval]) -> Result<(), Errno> {
     if tv.len() != 2 {
         return Err(EINVAL);
     }
-    z::utimes(path, tv.as_ptr() as *mut [Timeval; 2])
+    #[cfg(not(target_arch = "aarch64"))]
+    return z::utimes(path, tv.as_ptr() as *mut [Timeval; 2]);
+    #[cfg(target_arch = "aarch64")]
+    z::utimensat(AT_FDCWD, path, &mut timespecs(tv), 0)
 }
 
 /// `syscall.UtimesNano`: `ts` must have length 2.
@@ -281,7 +255,72 @@ pub fn futimesat(dirfd: isize, path: &str, tv: &[Timeval]) -> Result<(), Errno> 
     if tv.len() != 2 {
         return Err(EINVAL);
     }
-    z::futimesat(dirfd, path, tv.as_ptr() as *mut [Timeval; 2])
+    #[cfg(not(target_arch = "aarch64"))]
+    return z::futimesat(dirfd, path, tv.as_ptr() as *mut [Timeval; 2]);
+    #[cfg(target_arch = "aarch64")]
+    z::utimensat(dirfd, path, &mut timespecs(tv), 0)
+}
+
+/// linux/arm64 has no utimes or futimesat system call: Go's
+/// syscall_linux_arm64.go converts the times for utimensat.
+#[cfg(target_arch = "aarch64")]
+fn timespecs(tv: &[Timeval]) -> [Timespec; 2] {
+    [
+        nsec_to_timespec(timeval_to_nsec(tv[0])),
+        nsec_to_timespec(timeval_to_nsec(tv[1])),
+    ]
+}
+
+/// `syscall.Select`; linux/arm64 has only pselect6 (syscall_linux_arm64.go).
+#[cfg(target_arch = "aarch64")]
+pub fn select(
+    nfd: isize,
+    r: Option<&mut FdSet>,
+    w: Option<&mut FdSet>,
+    e: Option<&mut FdSet>,
+    timeout: Option<&mut Timeval>,
+) -> Result<isize, Errno> {
+    let ptr = |s: Option<&mut FdSet>| s.map_or(std::ptr::null_mut(), |s| s as *mut FdSet);
+    let mut ts = timeout.map(|tv| Timespec {
+        sec: tv.sec,
+        nsec: tv.usec * 1000,
+    });
+    let tsp = ts.as_mut().map_or(std::ptr::null_mut(), |t| t as *mut Timespec);
+    z::pselect(nfd, ptr(r), ptr(w), ptr(e), tsp, std::ptr::null_mut())
+}
+
+/// `syscall.Utime`; linux/arm64 has no utime system call.
+#[cfg(target_arch = "aarch64")]
+pub fn utime(path: &str, buf: &mut Utimbuf) -> Result<(), Errno> {
+    let tv = [
+        Timeval {
+            sec: buf.actime,
+            usec: 0,
+        },
+        Timeval {
+            sec: buf.modtime,
+            usec: 0,
+        },
+    ];
+    utimes(path, &tv)
+}
+
+/// `syscall.InotifyInit`; linux/arm64 has only inotify_init1.
+#[cfg(target_arch = "aarch64")]
+pub fn inotify_init() -> Result<isize, Errno> {
+    z::inotify_init1(0)
+}
+
+/// `syscall.Pause`; linux/arm64 has only ppoll.
+#[cfg(target_arch = "aarch64")]
+pub fn pause() -> Result<(), Errno> {
+    z::ppoll(
+        std::ptr::null_mut(),
+        0,
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+    )
+    .map(|_| ())
 }
 
 /// `syscall.Futimes`: the best Linux offers, and what the C library does.
@@ -413,7 +452,8 @@ pub fn mount(source: &str, target: &str, fstype: &str, flags: usize, data: &str)
     z::mount(source, target, fstype, flags, datap.as_ptr() as usize)
 }
 
-/// `syscall.Gettimeofday`.
+/// `syscall.Gettimeofday`; on linux/arm64 it is a generated wrapper.
+#[cfg(not(target_arch = "aarch64"))]
 pub fn gettimeofday(tv: &mut Timeval) -> Result<(), Errno> {
     raw::sc(SYS_GETTIMEOFDAY, [tv as *mut Timeval as usize, 0, 0, 0, 0, 0]).map(|_| ())
 }

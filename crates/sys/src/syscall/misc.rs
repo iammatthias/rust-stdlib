@@ -2,7 +2,7 @@
 //! the generated structs.
 use super::errno::{Errno, Signal};
 use super::types::*;
-use super::{EINVAL, SIGTRAP};
+use super::EINVAL;
 use std::ffi::OsString;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 
@@ -157,7 +157,18 @@ pub fn nsec_to_timeval(nsec: i64) -> Timeval {
         usec += 1_000_000;
         sec -= 1;
     }
-    Timeval { sec, usec }
+    set_timeval(sec, usec)
+}
+
+/// Go's per-architecture `setTimeval`: the fields' widths differ by target,
+/// and Darwin's Timeval has padding.
+#[allow(clippy::unnecessary_cast, clippy::needless_update)]
+fn set_timeval(sec: i64, usec: i64) -> Timeval {
+    Timeval {
+        sec: sec as _,
+        usec: usec as _,
+        ..Timeval::default()
+    }
 }
 
 impl Timespec {
@@ -174,20 +185,22 @@ impl Timespec {
 
 impl Timeval {
     /// `Timeval.Unix`: seconds and microseconds.
+    #[allow(clippy::unnecessary_cast)]
     pub fn unix(&self) -> (i64, i64) {
-        (self.sec, self.usec)
+        (self.sec as i64, self.usec as i64)
     }
 
     /// `Timeval.Nano`: nanoseconds since the epoch (wrapping, as in Go).
     pub fn nano(&self) -> i64 {
-        self.sec
-            .wrapping_mul(1_000_000_000)
-            .wrapping_add(self.usec.wrapping_mul(1000))
+        let (sec, usec) = self.unix();
+        sec.wrapping_mul(1_000_000_000)
+            .wrapping_add(usec.wrapping_mul(1000))
     }
 }
 
 // ---- methods of generated structs ------------------------------------------
 
+#[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
 impl PtraceRegs {
     /// `PtraceRegs.PC`.
     pub fn pc(&self) -> u64 {
@@ -200,30 +213,44 @@ impl PtraceRegs {
     }
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl PtraceRegs {
+    /// `PtraceRegs.PC`.
+    pub fn pc(&self) -> u64 {
+        self.pc
+    }
+
+    /// `PtraceRegs.SetPC`.
+    pub fn set_pc(&mut self, pc: u64) {
+        self.pc = pc;
+    }
+}
+
 impl Iovec {
     /// `Iovec.SetLen`.
     pub fn set_len(&mut self, length: isize) {
-        self.len = length as u64;
+        self.len = length as _;
     }
 }
 
 impl Msghdr {
     /// `Msghdr.SetControllen`.
     pub fn set_controllen(&mut self, length: isize) {
-        self.controllen = length as u64;
+        self.controllen = length as _;
     }
 }
 
 impl Cmsghdr {
     /// `Cmsghdr.SetLen`.
     pub fn set_len(&mut self, length: isize) {
-        self.len = length as u64;
+        self.len = length as _;
     }
 }
 
 // ---- WaitStatus -------------------------------------------------------------
 
-/// `syscall.WaitStatus`: a `wait4` status in Linux's encoding.
+/// `syscall.WaitStatus`: a `wait4` status. Linux and the BSDs share the
+/// encoding but not every method's reading of it (syscall_bsd.go).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub struct WaitStatus(pub u32);
 
@@ -245,13 +272,27 @@ impl WaitStatus {
     }
 
     /// `WaitStatus.Stopped`.
+    #[cfg(target_os = "linux")]
     pub fn stopped(&self) -> bool {
         self.0 & 0xFF == STOPPED
     }
 
+    /// `WaitStatus.Stopped`.
+    #[cfg(not(target_os = "linux"))]
+    pub fn stopped(&self) -> bool {
+        self.0 & MASK == STOPPED && Signal((self.0 >> SHIFT) as isize) != super::SIGSTOP
+    }
+
     /// `WaitStatus.Continued`.
+    #[cfg(target_os = "linux")]
     pub fn continued(&self) -> bool {
         self.0 == 0xFFFF
+    }
+
+    /// `WaitStatus.Continued`.
+    #[cfg(not(target_os = "linux"))]
+    pub fn continued(&self) -> bool {
+        self.0 & MASK == STOPPED && Signal((self.0 >> SHIFT) as isize) == super::SIGSTOP
     }
 
     /// `WaitStatus.CoreDump`.
@@ -264,7 +305,11 @@ impl WaitStatus {
         if !self.exited() {
             return -1;
         }
-        ((self.0 >> SHIFT) & 0xFF) as isize
+        if cfg!(target_os = "linux") {
+            ((self.0 >> SHIFT) & 0xFF) as isize
+        } else {
+            (self.0 >> SHIFT) as isize
+        }
     }
 
     /// `WaitStatus.Signal`: the terminating signal, or -1.
@@ -284,10 +329,19 @@ impl WaitStatus {
     }
 
     /// `WaitStatus.TrapCause`: the ptrace event of a SIGTRAP stop, or -1.
+    #[cfg(target_os = "linux")]
     pub fn trap_cause(&self) -> isize {
-        if self.stop_signal() != SIGTRAP {
+        if self.stop_signal() != super::SIGTRAP {
             return -1;
         }
         ((self.0 >> SHIFT) as isize) >> 8
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl WaitStatus {
+    /// `WaitStatus.TrapCause`: always -1 off Linux.
+    pub fn trap_cause(&self) -> isize {
+        -1
     }
 }

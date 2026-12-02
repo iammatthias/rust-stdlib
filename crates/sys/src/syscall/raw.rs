@@ -5,10 +5,12 @@ use super::{EINVAL, FD_CLOEXEC, F_GETFL, F_SETFD, F_SETFL, O_NONBLOCK};
 use std::ffi::CString;
 use std::os::raw::c_char;
 
-pub use crate::ffi::syscall::{
-    all_threads_syscall, all_threads_syscall6, raw_syscall, raw_syscall6, syscall, syscall6,
-};
-pub(crate) use crate::ffi::syscall::{sc, sc_all_threads, sc_no_error};
+pub(crate) use crate::ffi::syscall::sc;
+pub use crate::ffi::syscall::{raw_syscall, raw_syscall6, syscall, syscall6};
+#[cfg(target_os = "linux")]
+pub use crate::ffi::syscall::{all_threads_syscall, all_threads_syscall6};
+#[cfg(target_os = "linux")]
+pub(crate) use crate::ffi::syscall::{sc_all_threads, sc_no_error};
 
 /// `syscall.ByteSliceFromString`: the text of `s` followed by a NUL byte, or
 /// `EINVAL` if `s` contains a NUL byte.
