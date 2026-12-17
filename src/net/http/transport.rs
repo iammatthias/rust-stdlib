@@ -67,6 +67,7 @@ const ERR_KEEP_ALIVES_DISABLED: &str = "http: putIdleConn: keep alives disabled"
 const ERR_SERVER_CLOSED_IDLE: &str = "http: server closed idle connection";
 const ERR_READ_LOOP_EXITING: &str = "http: persistConn.readLoop exiting";
 const ERR_CLIENT_CONN_CLOSED: &str = "ClientConn closed";
+const ERR_CALLER_OWNS_CONN: &str = "read loop ending; caller owns writable underlying conn";
 const ERR_TLS_BACKEND: ErrorString = ErrorString(
     "http: https requests need Transport.TLSClientConfig from a TLS backend (rust-stdlib-tls)",
 );
@@ -1424,13 +1425,24 @@ impl PersistConn {
     }
 
     fn close(&self, reason: &str) {
-        let mut g = lock(&self.mu);
-        self.close_locked(&mut g, reason);
+        let closed = self.mark_closed(&mut lock(&self.mu), reason);
+        self.closed_conn_done(closed);
     }
-    fn close_locked(&self, g: &mut PcMut, reason: &str) {
-        if g.closed.is_none() {
-            g.closed = Some(reason.to_owned());
+    /// Go's `closeLocked`, without its `decConnsPerHost`: that locks the
+    /// pool, which holds its own lock while it locks `mu`, so callers pass
+    /// the result to [`Self::closed_conn_done`] once `mu` is released.
+    fn mark_closed(&self, g: &mut PcMut, reason: &str) -> bool {
+        if g.closed.is_some() {
+            return false;
+        }
+        g.closed = Some(reason.to_owned());
+        if reason != ERR_CALLER_OWNS_CONN {
             let _ = self.conn.close();
+        }
+        true
+    }
+    fn closed_conn_done(&self, closed: bool) {
+        if closed {
             self.core.dec_conns_per_host(&self.key);
         }
     }
@@ -1452,8 +1464,9 @@ impl PersistConn {
             };
             let mut g = lock(&self.mu);
             let Some(waiter) = g.waiting.take() else {
-                self.peek_fail_locked(&mut g, peeked.err());
+                let closed = self.peek_fail_locked(&mut g, peeked.err());
                 drop(g);
+                self.closed_conn_done(closed);
                 self.core.remove_idle(&self);
                 return;
             };
@@ -1480,10 +1493,10 @@ impl PersistConn {
     }
 
     /// Go's `readLoopPeekFailLocked`: the peek returned while no request was
-    /// waiting for a response.
-    fn peek_fail_locked(&self, g: &mut PcMut, peek_err: Option<io::Error>) {
+    /// waiting for a response. Reports whether it closed the connection.
+    fn peek_fail_locked(&self, g: &mut PcMut, peek_err: Option<io::Error>) -> bool {
         if g.closed.is_some() {
-            return;
+            return false;
         }
         let n = self.br.buffered();
         if n > 0 {
@@ -1491,8 +1504,7 @@ impl PersistConn {
             let (buf, _) = br.peek_available(n);
             if is_408_message(buf) {
                 drop(br);
-                self.close_locked(g, ERR_SERVER_CLOSED_IDLE);
-                return;
+                return self.mark_closed(g, ERR_SERVER_CLOSED_IDLE);
             }
             crate::log::printf(format_args!(
                 "Unsolicited response received on idle HTTP channel starting with {}; err={}",
@@ -1503,15 +1515,18 @@ impl PersistConn {
             ));
         }
         match peek_err {
-            Some(e) if crate::io::is_eof(&e) => self.close_locked(g, ERR_SERVER_CLOSED_IDLE),
-            None => self.close_locked(g, "readLoopPeekFailLocked: <nil>"),
-            Some(e) => self.close_locked(g, &format!("readLoopPeekFailLocked: {e}")),
+            Some(e) if crate::io::is_eof(&e) => self.mark_closed(g, ERR_SERVER_CLOSED_IDLE),
+            None => self.mark_closed(g, "readLoopPeekFailLocked: %!w(<nil>)"),
+            Some(e) => self.mark_closed(g, &format!("readLoopPeekFailLocked: {e}")),
         }
     }
     fn cancel_request(&self, err: BoxedCause) {
-        let mut g = lock(&self.mu);
-        g.canceled_err = Some(err);
-        self.close_locked(&mut g, "net/http: request canceled");
+        let closed = {
+            let mut g = lock(&self.mu);
+            g.canceled_err = Some(err);
+            self.mark_closed(&mut g, "net/http: request canceled")
+        };
+        self.closed_conn_done(closed);
     }
 
     /// Go's `wroteRequest`: did the writer finish successfully? Waits a
@@ -1953,7 +1968,9 @@ impl BodyState {
             }
         };
         if caller_owns_conn {
-            // The Response body owns the connection (protocol switch).
+            // The Response body owns the connection (protocol switch): it
+            // is closed to requests but its socket stays open.
+            self.pc.close(ERR_CALLER_OWNS_CONN);
             send(false);
             return;
         }
@@ -3097,12 +3114,12 @@ impl Drop for ClientConn {
     /// it until that response ends.
     fn drop(&mut self) {
         if let ClientConnInner::H1(pc) = &self.inner {
-            let mut g = lock(&pc.mu);
-            if g.in_flight {
-                g.orphaned = true;
-            } else {
-                pc.close_locked(&mut g, ERR_CLIENT_CONN_CLOSED);
-            }
+            let closed = {
+                let mut g = lock(&pc.mu);
+                g.orphaned = g.in_flight;
+                !g.in_flight && pc.mark_closed(&mut g, ERR_CLIENT_CONN_CLOSED)
+            };
+            pc.closed_conn_done(closed);
         }
     }
 }

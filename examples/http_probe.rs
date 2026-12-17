@@ -1144,7 +1144,7 @@ fn idle_op(f: &[Vec<u8>]) -> String {
             // A failed request leaves its connection short of k, so the
             // server may never close it.
             let _ = closed.recv_timeout(std::time::Duration::from_secs(2));
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            std::thread::sleep(std::time::Duration::from_millis(200));
         }
         let (method, body) = line.split_once('\t').expect("request line");
         let mut req = Request::new(method, &format!("http://{addr}/")).expect("request");

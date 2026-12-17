@@ -997,7 +997,7 @@ func idleOp(f []string) string {
 			case <-closed:
 			case <-time.After(2 * time.Second):
 			}
-			time.Sleep(50 * time.Millisecond)
+			time.Sleep(200 * time.Millisecond)
 		}
 		method, body, _ := strings.Cut(line, "\t")
 		var rb io.Reader

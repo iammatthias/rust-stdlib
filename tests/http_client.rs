@@ -926,73 +926,6 @@ fn request_body_read_error_keeps_its_type() {
     }
 }
 
-/// Reads one request (head and `Content-Length` body) from `s`.
-fn read_raw_request(s: &mut std::net::TcpStream) -> String {
-    let mut buf = Vec::new();
-    let mut b = [0u8; 1024];
-    loop {
-        if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            let head = String::from_utf8_lossy(&buf[..end]).into_owned();
-            let length = head
-                .lines()
-                .find_map(|l| {
-                    let (k, v) = l.split_once(':')?;
-                    k.eq_ignore_ascii_case("content-length")
-                        .then(|| v.trim().parse::<usize>().ok())?
-                })
-                .unwrap_or(0);
-            if buf.len() >= end + 4 + length {
-                return head;
-            }
-        }
-        let n = s.read(&mut b).unwrap();
-        assert!(n > 0, "client closed before a full request");
-        buf.extend_from_slice(&b[..n]);
-    }
-}
-
-/// A server that answers each connection's first request with a keep-alive
-/// 201 and then closes it, as Node does once its keep-alive timeout passes.
-/// Reports each close on the returned channel.
-fn start_close_after_one_server() -> (String, Arc<AtomicUsize>, std::sync::mpsc::Receiver<()>) {
-    let ln = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = ln.local_addr().unwrap().to_string();
-    let requests = Arc::new(AtomicUsize::new(0));
-    let r2 = requests.clone();
-    let (tx, rx) = std::sync::mpsc::channel();
-    thread::spawn(move || {
-        for s in ln.incoming() {
-            let Ok(mut s) = s else { return };
-            read_raw_request(&mut s);
-            r2.fetch_add(1, Ordering::SeqCst);
-            s.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n")
-                .unwrap();
-            drop(s);
-            if tx.send(()).is_err() {
-                return;
-            }
-        }
-    });
-    (addr, requests, rx)
-}
-
-#[test]
-fn post_after_server_closes_idle_connection_dials_again() {
-    let (addr, requests, closed) = start_close_after_one_server();
-    let c = no_proxy_client();
-    let url = format!("http://{addr}/");
-    let resp = c.post(&url, "text/plain", Some("one".into())).unwrap();
-    assert_eq!(resp.status_code, 201);
-    closed.recv().unwrap();
-    // Let the peer's FIN arrive before the second request takes the connection.
-    thread::sleep(Duration::from_millis(100));
-    let resp = c
-        .post(&url, "text/plain", Some("two".into()))
-        .expect("second POST after the server closed the idle connection");
-    assert_eq!(resp.status_code, 201);
-    assert_eq!(requests.load(Ordering::SeqCst), 2);
-}
-
 type WriteFn = dyn Fn(&dyn net::Conn, &[u8]) -> Result<usize, net::NetError> + Send + Sync;
 
 /// Go's `writerFuncConn`: a connection whose writes go through `write`.
@@ -1036,10 +969,10 @@ impl net::Conn for WriterFuncConn {
 /// Go's two `...SomeWritten` cases are not ported. They make `Write` return
 /// one byte together with the unexported `errServerClosedIdle`; a Rust
 /// `Conn::write` returns a count or an error, not both, and the sentinel
-/// reaches a round trip here only from the connection's own reader, which
-/// `post_after_server_closes_idle_connection_dials_again` covers. Go's
-/// `Retried.` line comes from a test hook this port has no counterpart for;
-/// the second `Dial` shows the retry instead.
+/// reaches a round trip here only from the connection's own reader (see
+/// `post_after_server_closes_idle_connection_dials_again` in
+/// src/net/http/transport_test.rs). Go's `Retried.` line comes from a test
+/// hook this port has no counterpart for; the second `Dial` shows the retry.
 #[test]
 fn retry_requests_on_error() {
     struct Case {

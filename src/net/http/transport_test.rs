@@ -103,3 +103,63 @@ fn transport_server_closing_unexpectedly() {
     assert_eq!(body1, body2, "expected body1 and body2 to be equal");
     assert_ne!(body2, body3, "expected body2 and body3 to be different");
 }
+
+/// Reads one request (head and `Content-Length` body) from `s`.
+fn read_raw_request(s: &mut std::net::TcpStream) {
+    let mut buf = Vec::new();
+    let mut b = [0u8; 1024];
+    loop {
+        if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+            let length = head
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())?
+                })
+                .unwrap_or(0);
+            if buf.len() >= end + 4 + length {
+                return;
+            }
+        }
+        let n = s.read(&mut b).unwrap();
+        assert!(n > 0, "client closed before a full request");
+        buf.extend_from_slice(&b[..n]);
+    }
+}
+
+/// A POST on a connection the server closed after answering it with
+/// keep-alive, as Node does once its 5 s keep-alive timeout passes, dials a
+/// new connection instead of failing with `EOF`.
+#[test]
+fn post_after_server_closes_idle_connection_dials_again() {
+    let ln = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", ln.local_addr().unwrap());
+    let requests = Arc::new(AtomicI64::new(0));
+    let served = requests.clone();
+    std::thread::spawn(move || {
+        for s in ln.incoming() {
+            let Ok(mut s) = s else { return };
+            read_raw_request(&mut s);
+            served.fetch_add(1, Ordering::SeqCst);
+            s.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+        }
+    });
+    let tr = Arc::new(Transport::default());
+    let c = client_for(&tr);
+    let resp = c.post(&url, "text/plain", Some("one".into())).unwrap();
+    assert_eq!(resp.status_code, 201);
+    // Wait for the connection's reader to see the close. A transport that
+    // never notices still gets the second POST, which must not fail.
+    let start = std::time::Instant::now();
+    while idle_conn_count(&tr) != 0 && start.elapsed() < StdDuration::from_secs(2) {
+        std::thread::sleep(StdDuration::from_millis(10));
+    }
+    let resp = c
+        .post(&url, "text/plain", Some("two".into()))
+        .expect("second POST after the server closed the idle connection");
+    assert_eq!(resp.status_code, 201);
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+}
