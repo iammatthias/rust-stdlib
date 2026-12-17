@@ -74,6 +74,10 @@ impl Body {
     pub fn is_in_memory(&self) -> bool {
         self.in_memory
     }
+    pub(crate) fn with_in_memory(mut self, in_memory: bool) -> Self {
+        self.in_memory = in_memory;
+        self
+    }
     /// Marks this body as `MaxBytesReader`'s (Go checks the dynamic type).
     pub(crate) fn mark_max_bytes(mut self) -> Self {
         self.max_bytes = true;

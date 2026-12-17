@@ -1050,6 +1050,126 @@ fn redirect_op(f: &[Vec<u8>]) -> String {
     hex(format!("{}\n{}", norm(&transcript), result))
 }
 
+/// Reads one request head and its `Content-Length` body; returns the method,
+/// or `None` when the client closed the connection.
+fn read_raw_request(r: &mut io::BufReader<std::net::TcpStream>) -> Option<String> {
+    let mut method = String::new();
+    let mut length = 0usize;
+    let mut first = true;
+    loop {
+        let mut line = String::new();
+        if r.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
+        let line = line.trim_end();
+        if first {
+            method = line.split(' ').next().unwrap_or("").to_owned();
+            first = false;
+        } else if line.is_empty() {
+            break;
+        } else if let Some((k, v)) = line.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {
+                length = v.trim().parse().ok()?;
+            }
+        }
+    }
+    let mut body = vec![0u8; length];
+    r.read_exact(&mut body).ok()?;
+    Some(method)
+}
+
+/// Mirrors `idleOp` in tools/http_oracle.go.
+fn idle_op(f: &[Vec<u8>]) -> String {
+    let spec = s(&f[0]);
+    let mut lines = spec.split('\n');
+    let head = lines.next().unwrap_or("");
+    let (k, end) = head
+        .strip_prefix("k=")
+        .and_then(|r| r.split_once(" end="))
+        .expect("idle spec head");
+    let k: usize = k.parse().expect("k");
+    let end = end.to_owned();
+    let reqs: Vec<&str> = lines.collect();
+    let ln = std::net::TcpListener::bind("127.0.0.1:0").expect("listen");
+    let addr = ln.local_addr().expect("addr").to_string();
+    let (closed_tx, closed) = std::sync::mpsc::channel::<()>();
+    let counts = Arc::new(Mutex::new((0usize, 0usize)));
+    let server_counts = counts.clone();
+    let server = ln.try_clone().expect("listener clone");
+    std::thread::spawn(move || {
+        for c in server.incoming() {
+            let Ok(c) = c else { return };
+            let ci = {
+                let mut g = server_counts.lock().expect("counts");
+                g.0 += 1;
+                g.0
+            };
+            let mut w = c.try_clone().expect("conn clone");
+            let mut r = io::BufReader::new(c);
+            for ri in 1..=k {
+                let Some(method) = read_raw_request(&mut r) else {
+                    break;
+                };
+                server_counts.lock().expect("counts").1 += 1;
+                let body = format!("c{ci}r{ri}");
+                let mut resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                if method != "HEAD" {
+                    resp.push_str(&body);
+                }
+                let _ = w.write_all(resp.as_bytes());
+            }
+            let _ = match end.as_str() {
+                "408" => w.write_all(
+                    b"HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                ),
+                "junk" => w.write_all(b"junk\r\n"),
+                _ => Ok(()),
+            };
+            let _ = w.shutdown(std::net::Shutdown::Both);
+            drop(w);
+            drop(r);
+            if closed_tx.send(()).is_err() {
+                return;
+            }
+        }
+    });
+    let tr = Arc::new(http::Transport::default());
+    let client = http::client::Client {
+        transport: Some(tr.clone()),
+        ..http::client::Client::default()
+    };
+    let mut out = Vec::new();
+    for (i, line) in reqs.iter().enumerate() {
+        if i > 0 && i % k == 0 {
+            // A failed request leaves its connection short of k, so the
+            // server may never close it.
+            let _ = closed.recv_timeout(std::time::Duration::from_secs(2));
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let (method, body) = line.split_once('\t').expect("request line");
+        let mut req = Request::new(method, &format!("http://{addr}/")).expect("request");
+        if body != "-" {
+            req = req.with_body(http::RequestBody::from(body));
+        }
+        match client.do_request(req) {
+            Err(e) => out.push(format!("err {}", e.to_string().replace(&addr, "S"))),
+            Ok(res) => {
+                let b = res.body.expect("body");
+                let (data, err) = match b.read_all() {
+                    Ok(d) => (d, "<nil>".to_owned()),
+                    Err(e) => (Vec::new(), e.to_string()),
+                };
+                let _ = b.close();
+                out.push(format!("{} {} {}", res.status_code, go_quote(&data), err));
+            }
+        }
+    }
+    tr.close_idle_connections_now();
+    let g = counts.lock().expect("counts");
+    out.push(format!("conns={} served={}", g.0, g.1));
+    hex(out.join("\n"))
+}
+
 fn go_quote(b: &[u8]) -> String {
     rust_stdlib::strconv::quote(b)
 }
@@ -1073,6 +1193,7 @@ fn handle(line: &str) -> String {
         "Y" => proxy_op(&f),
         "Z" => conn_op(&f),
         "L" => redirect_op(&f),
+        "I" => idle_op(&f),
         _ => "UNKNOWN".into(),
     }
 }

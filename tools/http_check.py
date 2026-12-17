@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Differentially check the Go-shaped net/http API against Go: ServeMux routing
 tables, cookies, request and response parse/write round trips, dates and
-versions, FileServer/ServeContent and client redirect policy."""
+versions, FileServer/ServeContent, client redirect policy and idle connections
+the server closes."""
 import os
 from pathlib import Path
 import random
@@ -622,6 +623,25 @@ def cors_records(count):
     return out
 
 
+# ------------------------------------------- idle connections the server closes
+
+def idle_records(count):
+    """Requests to a server that ends each connection after k responses."""
+    out = []
+    for _ in range(count):
+        k = RNG.choice([1, 1, 2, 3])
+        lines = [f"k={k} end={RNG.choice(['eof', 'eof', '408', 'junk'])}"]
+        for _ in range(RNG.randint(2, 6)):
+            method = RNG.choice(["GET", "POST", "POST", "PUT", "DELETE", "HEAD"])
+            if method in ("POST", "PUT"):
+                body = RNG.choice(["-", "payload", "x" * 30])
+            else:
+                body = RNG.choice(["-", "-", "-", "b"]) if method != "HEAD" else "-"
+            lines.append(f"{method}\t{body}")
+        out.append(("I", [hexf("\n".join(lines))]))
+    return out
+
+
 # ------------------------------------------------------------------- driver
 
 def corpus():
@@ -632,7 +652,8 @@ def corpus():
             + cors_records(400)
             + proxy_records(count("HTTP_CHECK_PROXY", 2500))
             + conn_records(count("HTTP_CHECK_CONN", 500))
-            + client_records(count("HTTP_CHECK_CLIENT", 800)))
+            + client_records(count("HTTP_CHECK_CLIENT", 800))
+            + idle_records(count("HTTP_CHECK_IDLE", 120)))
 
 
 def run(command, payload, env):
