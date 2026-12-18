@@ -59,7 +59,9 @@
       "note": "a Token owns its text, so it stays valid after later Decoder calls; Go panics when a voided Token is used"
     },
     "Decoder.ReadValue": {
-      "rust": "rust_stdlib::encoding::json::jsontext::Decoder::read_value"
+      "rust": "rust_stdlib::encoding::json::jsontext::Decoder::read_value",
+      "deviation": "native-stack-recursion",
+      "note": "Decoding recurses once per nesting level on the native thread stack, which is fixed-size in Rust (Go's grows on demand), so Go's 10000 levels overflow a default 2 MiB thread stack and abort the process. Every recursive decoder (v1, v2 and jsontext.Decoder.ReadValue) stops once it has used encoding::json::set_max_decode_stack's per-thread budget (default 1 MiB) and returns Go's 'exceeded max depth' error instead. Measured in release with the default: about 1000 levels for v1 into Value, 2000 for v2 into any, 2250 for ReadValue; debug builds stop sooner. Raise the budget on a thread with a larger stack to decode the full 10000 levels (tested with 500 MiB on a 512 MiB thread)."
     },
     "Decoder.Reset": {
       "rust": "rust_stdlib::encoding::json::jsontext::Decoder::reset"

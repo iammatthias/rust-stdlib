@@ -20,7 +20,8 @@
     },
     "Decoder.Decode": {
       "rust": "rust_stdlib::encoding::json::Decoder::decode",
-      "note": "generic over the target type, returns the value; end of input is Error::Eof"
+      "note": "generic over the target type, returns the value; end of input is Error::Eof. Decoding recurses once per nesting level on the native thread stack, which is fixed-size in Rust (Go's grows on demand), so Go's 10000 levels overflow a default 2 MiB thread stack and abort the process. Every recursive decoder (v1, v2 and jsontext.Decoder.ReadValue) stops once it has used encoding::json::set_max_decode_stack's per-thread budget (default 1 MiB) and returns Go's 'exceeded max depth' error instead. Measured in release with the default: about 1000 levels for v1 into Value, 2000 for v2 into any, 2250 for ReadValue; debug builds stop sooner. Raise the budget on a thread with a larger stack to decode the full 10000 levels (tested with 500 MiB on a 512 MiB thread).",
+      "deviation": "native-stack-recursion"
     },
     "Decoder.DisallowUnknownFields": {
       "rust": "rust_stdlib::encoding::json::Decoder::disallow_unknown_fields"
@@ -212,8 +213,8 @@
     },
     "Unmarshal": {
       "rust": "rust_stdlib::encoding::json::unmarshal",
-      "note": "Unmarshal returns the decoded value, or only the error after a type error: Go fills the destination as far as it can and returns the UnmarshalTypeError with it. Decoding into an existing value is unmarshal_into; there is no nil versus empty.",
-      "deviation": "decode-builds-value"
+      "note": "Unmarshal returns the decoded value, or only the error after a type error: Go fills the destination as far as it can and returns the UnmarshalTypeError with it. Decoding into an existing value is unmarshal_into; there is no nil versus empty. Decoding recurses once per nesting level on the native thread stack, which is fixed-size in Rust (Go's grows on demand), so Go's 10000 levels overflow a default 2 MiB thread stack and abort the process. Every recursive decoder (v1, v2 and jsontext.Decoder.ReadValue) stops once it has used encoding::json::set_max_decode_stack's per-thread budget (default 1 MiB) and returns Go's 'exceeded max depth' error instead. Measured in release with the default: about 1000 levels for v1 into Value, 2000 for v2 into any, 2250 for ReadValue; debug builds stop sooner. Raise the budget on a thread with a larger stack to decode the full 10000 levels (tested with 500 MiB on a 512 MiB thread).",
+      "deviation": "decode-builds-value+native-stack-recursion"
     },
     "UnmarshalArrayFromAnyLength": {
       "rust": "rust_stdlib::encoding::json::unmarshal_array_from_any_length",

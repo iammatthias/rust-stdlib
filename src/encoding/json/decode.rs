@@ -14,7 +14,7 @@ use super::{
     fields::{resolve, Field, FieldList},
     options::Flag,
     scanner::{check_valid, Scanner},
-    Bytes, Error, Map, Number, Options, RawMessage, UnmarshalTypeError, Value,
+    stack, Bytes, Error, Map, Number, Options, RawMessage, SyntaxError, UnmarshalTypeError, Value,
 };
 
 /// Decoder settings that travel with a decode (`Decoder.UseNumber` and
@@ -102,6 +102,28 @@ enum Kind<'a> {
     Object(Vec<Member<'a>>),
 }
 
+/// Drops a parsed tree without recursing: the scanner admits 10000 levels,
+/// and a recursive drop of that many overflows a thread's stack.
+impl Drop for Kind<'_> {
+    fn drop(&mut self) {
+        let mut pending = Vec::new();
+        self.take_children(&mut pending);
+        while let Some(mut node) = pending.pop() {
+            node.kind.take_children(&mut pending);
+        }
+    }
+}
+
+impl<'a> Kind<'a> {
+    fn take_children(&mut self, out: &mut Vec<Node<'a>>) {
+        match self {
+            Kind::Array(items) => out.append(items),
+            Kind::Object(members) => out.extend(members.drain(..).map(|m| m.value)),
+            _ => {}
+        }
+    }
+}
+
 struct Member<'a> {
     key: String,
     key_start: usize,
@@ -110,6 +132,12 @@ struct Member<'a> {
 }
 
 impl<'a> Node<'a> {
+    /// Enters one level of a recursive decode (see [`Frame`]).
+    fn frame(&self) -> Result<stack::Frame, Error> {
+        stack::Frame::enter().ok_or_else(|| {
+            Error::SyntaxError(SyntaxError::new("exceeded max depth", self.start as i64))
+        })
+    }
     /// The value's JSON text.
     pub fn raw(&self) -> &'a [u8] {
         &self.data[self.start..self.end]
@@ -172,6 +200,7 @@ impl<'a> Node<'a> {
         self.value_in(cx, false)
     }
     fn value_in(&self, cx: &DecodeState, sorted: bool) -> Result<Value, Error> {
+        let _frame = self.frame()?;
         Ok(match &self.kind {
             Kind::Null => Value::Null,
             Kind::Bool(b) => Value::Bool(*b),
@@ -965,6 +994,7 @@ fn with_builder<T: DeserializeFields, R>(
     struct_name: &'static str,
     run: impl FnOnce(&mut Builder<'_, '_>) -> Result<R, Error>,
 ) -> Result<R, Error> {
+    let _frame = node.frame()?;
     let mut list = FieldList::new();
     T::json_fields(&mut list);
     let n = list.slots();
@@ -1291,6 +1321,7 @@ impl<T: Deserialize> Deserialize for Vec<T> {
             .collect()
     }
     fn unmarshal_json(node: &Node<'_>, cx: &mut DecodeState) -> Result<Self, Error> {
+        let _frame = node.frame()?;
         match &node.kind {
             Kind::Array(items) => items
                 .iter()
@@ -1305,6 +1336,7 @@ impl<T: Deserialize> Deserialize for Vec<T> {
     /// (so structs merge), the vector takes the length of the JSON array and
     /// `null` empties it. A type error is returned after the other elements are decoded.
     fn unmarshal_json_into(&mut self, node: &Node<'_>, cx: &mut DecodeState) -> Result<(), Error> {
+        let _frame = node.frame()?;
         let items = match &node.kind {
             Kind::Array(items) => items,
             Kind::Null => {
@@ -1391,6 +1423,7 @@ impl<T: Deserialize, const N: usize> Deserialize for [T; N] {
             .map_err(|_| Error::Type("array length mismatch"))
     }
     fn unmarshal_json(node: &Node<'_>, cx: &mut DecodeState) -> Result<Self, Error> {
+        let _frame = node.frame()?;
         let items = match &node.kind {
             Kind::Array(items) => items.as_slice(),
             Kind::Null => &[],
@@ -1412,6 +1445,7 @@ impl<T: Deserialize, const N: usize> Deserialize for [T; N] {
     /// Go decodes into the elements in place and zeroes the ones the JSON
     /// array leaves out; `null` changes nothing.
     fn unmarshal_json_into(&mut self, node: &Node<'_>, cx: &mut DecodeState) -> Result<(), Error> {
+        let _frame = node.frame()?;
         let items = match &node.kind {
             Kind::Array(items) => items.as_slice(),
             Kind::Null => return Ok(()),
@@ -1541,6 +1575,7 @@ fn decode_entries<K: MapKey, V: Deserialize>(
     type_name: String,
     mut insert: impl FnMut(K, V),
 ) -> Result<(), Error> {
+    let _frame = node.frame()?;
     match &node.kind {
         Kind::Object(members) => {
             for m in members {

@@ -21,6 +21,7 @@ use super::structs::{FallbackMarshal, FallbackUnmarshal, StructDesc};
 use super::typeinfo::TypeInfo;
 use crate::encoding::json::jsontext::flags;
 use crate::encoding::json::jsontext::{Decoder, Encoder, Error, Options, SyntacticError};
+use crate::encoding::json::stack::Frame;
 
 /// A Rust type that can be marshaled to JSON (the counterpart of the types
 /// `reflect` can walk in Go).
@@ -205,6 +206,9 @@ pub fn marshal_value<T: MarshalTo>(enc: &mut Encoder<'_>, v: &T) -> Result<(), E
 /// [`Unmarshalers`](super::Unmarshalers) for its type if there are any, then
 /// through the type itself.
 pub fn unmarshal_value<T: UnmarshalFrom>(dec: &mut Decoder<'_>, v: &mut T) -> Result<(), Error> {
+    let Some(_frame) = Frame::enter() else {
+        return Err(dec.s.max_depth_error());
+    };
     if let Some(us) = dec.s.opts.unmarshalers.clone() {
         for f in us.lookup(TypeId::of::<T>()) {
             match f(dec, v as &mut dyn Any) {

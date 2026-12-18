@@ -11,6 +11,7 @@ use super::state::{ObjectNamespace, Pointer, State, MAX_NESTING_DEPTH};
 use super::token::{Kind, Token, KIND_BEGIN_ARRAY, KIND_BEGIN_OBJECT, KIND_INVALID, KIND_STRING};
 use super::value::Value;
 use super::wire::{self, NumberState, ValueFlags};
+use crate::encoding::json::stack::Frame;
 
 const INVALIDATE_BUFFER_BYTE: u8 = b'#';
 
@@ -366,6 +367,13 @@ impl<'r> DecoderState<'r> {
     // ------------------------------------------------------------- errors
 
     /// `wrapSyntacticError`.
+    /// The "exceeded max depth" error for a value about to be read, once
+    /// the decode has used its stack budget.
+    pub(crate) fn max_depth_error(&mut self) -> Error {
+        let pos = self.prev_end;
+        self.wrap_syntactic_error(Error::MaxDepth, pos, 1)
+    }
+
     pub(crate) fn wrap_syntactic_error(&mut self, err: Error, pos: usize, where_: i32) -> Error {
         if matches!(err, Error::Eof | Error::Io(_)) {
             return err;
@@ -995,7 +1003,9 @@ impl<'r> DecoderState<'r> {
     ) -> (usize, Option<Error>) {
         if pos >= self.blen || self.buf()[pos] != b'{' {
             panic!("BUG: consumeObject must be called with a buffer that starts with '{{'");
-        } else if depth == MAX_NESTING_DEPTH + 1 {
+        }
+        let frame = Frame::enter();
+        if depth == MAX_NESTING_DEPTH + 1 || frame.is_none() {
             return (pos, Some(Error::MaxDepth));
         }
         pos += 1;
@@ -1124,7 +1134,9 @@ impl<'r> DecoderState<'r> {
     ) -> (usize, Option<Error>) {
         if pos >= self.blen || self.buf()[pos] != b'[' {
             panic!("BUG: consumeArray must be called with a buffer that starts with '['");
-        } else if depth == MAX_NESTING_DEPTH + 1 {
+        }
+        let frame = Frame::enter();
+        if depth == MAX_NESTING_DEPTH + 1 || frame.is_none() {
             return (pos, Some(Error::MaxDepth));
         }
         pos += 1;

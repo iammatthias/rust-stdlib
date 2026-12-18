@@ -7,6 +7,8 @@
 //! `encoding/json` v1 wrapper uses, together with the wrapper's own glue.
 use std::io::{self, Read, Write};
 
+use super::stack::Frame;
+
 use super::{
     decode::{parse_node, root_context, unquote},
     encode::marshal_with,
@@ -756,7 +758,8 @@ impl<R: Read> Reader<R> {
     }
 
     fn consume_object(&mut self, mut pos: usize, mut depth: usize) -> Step<usize> {
-        if depth == MAX_NESTING_DEPTH + 1 {
+        let frame = Frame::enter();
+        if depth == MAX_NESTING_DEPTH + 1 || frame.is_none() {
             return Err((pos, Cause::Msg(ERR_MAX_DEPTH)));
         }
         pos += 1;
@@ -801,7 +804,8 @@ impl<R: Read> Reader<R> {
     }
 
     fn consume_array(&mut self, mut pos: usize, mut depth: usize) -> Step<usize> {
-        if depth == MAX_NESTING_DEPTH + 1 {
+        let frame = Frame::enter();
+        if depth == MAX_NESTING_DEPTH + 1 || frame.is_none() {
             return Err((pos, Cause::Msg(ERR_MAX_DEPTH)));
         }
         pos += 1;

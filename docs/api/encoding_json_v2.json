@@ -126,13 +126,13 @@
     },
     "Unmarshal": {
       "rust": "rust_stdlib::encoding::json::v2::unmarshal",
-      "deviation": "reflection",
-      "note": "the destination is a &mut T for a type implementing UnmarshalFrom (derive it with rust_stdlib_derive::UnmarshalFrom), updated in place like Go's pointer target; a nil pointer argument cannot occur; the v1 compatibility options are not supported"
+      "deviation": "reflection+native-stack-recursion",
+      "note": "the destination is a &mut T for a type implementing UnmarshalFrom (derive it with rust_stdlib_derive::UnmarshalFrom), updated in place like Go's pointer target; a nil pointer argument cannot occur; the v1 compatibility options are not supported. Decoding recurses once per nesting level on the native thread stack, which is fixed-size in Rust (Go's grows on demand), so Go's 10000 levels overflow a default 2 MiB thread stack and abort the process. Every recursive decoder (v1, v2 and jsontext.Decoder.ReadValue) stops once it has used encoding::json::set_max_decode_stack's per-thread budget (default 1 MiB) and returns Go's 'exceeded max depth' error instead. Measured in release with the default: about 1000 levels for v1 into Value, 2000 for v2 into any, 2250 for ReadValue; debug builds stop sooner. Raise the budget on a thread with a larger stack to decode the full 10000 levels (tested with 500 MiB on a 512 MiB thread)."
     },
     "UnmarshalDecode": {
       "rust": "rust_stdlib::encoding::json::v2::unmarshal_decode",
-      "deviation": "reflection",
-      "note": "the destination is a &mut T for a type implementing UnmarshalFrom; options are a slice"
+      "deviation": "reflection+native-stack-recursion",
+      "note": "the destination is a &mut T for a type implementing UnmarshalFrom; options are a slice. Decoding recurses once per nesting level on the native thread stack, which is fixed-size in Rust (Go's grows on demand), so Go's 10000 levels overflow a default 2 MiB thread stack and abort the process. Every recursive decoder (v1, v2 and jsontext.Decoder.ReadValue) stops once it has used encoding::json::set_max_decode_stack's per-thread budget (default 1 MiB) and returns Go's 'exceeded max depth' error instead. Measured in release with the default: about 1000 levels for v1 into Value, 2000 for v2 into any, 2250 for ReadValue; debug builds stop sooner. Raise the budget on a thread with a larger stack to decode the full 10000 levels (tested with 500 MiB on a 512 MiB thread)."
     },
     "UnmarshalFromFunc": {
       "rust": "rust_stdlib::encoding::json::v2::unmarshal_from_func",
@@ -146,8 +146,8 @@
     },
     "UnmarshalRead": {
       "rust": "rust_stdlib::encoding::json::v2::unmarshal_read",
-      "deviation": "reflection",
-      "note": "the destination is a &mut T for a type implementing UnmarshalFrom"
+      "deviation": "reflection+native-stack-recursion",
+      "note": "the destination is a &mut T for a type implementing UnmarshalFrom. Decoding recurses once per nesting level on the native thread stack, which is fixed-size in Rust (Go's grows on demand), so Go's 10000 levels overflow a default 2 MiB thread stack and abort the process. Every recursive decoder (v1, v2 and jsontext.Decoder.ReadValue) stops once it has used encoding::json::set_max_decode_stack's per-thread budget (default 1 MiB) and returns Go's 'exceeded max depth' error instead. Measured in release with the default: about 1000 levels for v1 into Value, 2000 for v2 into any, 2250 for ReadValue; debug builds stop sooner. Raise the budget on a thread with a larger stack to decode the full 10000 levels (tested with 500 MiB on a 512 MiB thread)."
     },
     "Unmarshaler": {
       "rust": "rust_stdlib::encoding::json::v2::Unmarshaler",

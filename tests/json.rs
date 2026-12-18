@@ -235,6 +235,95 @@ fn nesting_depth_limit_is_10000() {
     assert_eq!(out, ok);
 }
 
+/// Runs `f` on a thread with `stack` bytes of stack, as a server's
+/// connection thread would.
+fn on_stack<T: Send + 'static>(stack: usize, f: impl FnOnce() -> T + Send + 'static) -> T {
+    std::thread::Builder::new()
+        .stack_size(stack)
+        .spawn(f)
+        .expect("spawn")
+        .join()
+        .expect("thread")
+}
+
+fn nested(levels: usize, object: bool) -> Vec<u8> {
+    let (open, close) = if object { ("{\"a\":", "}") } else { ("[", "]") };
+    let inner = if object { "1" } else { "" };
+    format!("{}{inner}{}", open.repeat(levels), close.repeat(levels)).into_bytes()
+}
+
+/// Nesting deeper than a default 2 MiB thread stack can recurse through is
+/// a decode error, not a stack overflow that aborts the process. Every
+/// recursive decoder is covered: v1 into a dynamic value and through a
+/// stream, v2 into `any`, `[]any` and `jsontext.Value`, and jsontext's
+/// `ReadValue`.
+#[test]
+fn deep_nesting_is_an_error_not_an_abort() {
+    on_stack(2 << 20, || {
+        for object in [false, true] {
+            let doc = nested(9999, object);
+            let want = "exceeded max depth";
+            let e = unmarshal::<Value>(&doc).unwrap_err().to_string();
+            assert!(e.contains(want), "v1 unmarshal: {e}");
+            if !object {
+                let e = unmarshal::<Vec<Value>>(&doc).unwrap_err().to_string();
+                assert!(e.contains(want), "v1 unmarshal Vec: {e}");
+            }
+            let e = json::Decoder::new(&doc[..])
+                .decode::<Value>()
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(want), "v1 Decoder: {e}");
+            let mut any = json::v2::Any::Null;
+            let e = json::v2::unmarshal(&doc, &mut any, &[])
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(want), "v2 any: {e}");
+            let mut list: Vec<json::v2::Any> = Vec::new();
+            let e = json::v2::unmarshal(&doc, &mut list, &[])
+                .unwrap_err()
+                .to_string();
+            if !object {
+                assert!(e.contains(want), "v2 []any: {e}");
+            }
+            let mut raw = json::jsontext::Value::default();
+            let e = json::v2::unmarshal(&doc, &mut raw, &[])
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(want), "v2 jsontext.Value: {e}");
+            let e = json::jsontext::Decoder::new(&doc[..], &[])
+                .read_value()
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(want), "jsontext ReadValue: {e}");
+        }
+        // The thread decodes again once the deep document is refused.
+        assert_eq!(unmarshal::<Value>(b"[[1]]").unwrap().to_string(), "[[1]]");
+    });
+}
+
+/// Go's TestUnmarshalMaxDepth: 10000 levels decode and 10001 do not, on a
+/// stack, and with a budget, big enough for the recursion.
+#[test]
+fn unmarshal_max_depth_with_a_large_stack() {
+    on_stack(512 << 20, || {
+        json::set_max_decode_stack(500 << 20);
+        for object in [false, true] {
+            let under = nested(10000, object);
+            unmarshal::<Value>(&under).expect("v1 10000 levels");
+            let mut any = json::v2::Any::Null;
+            json::v2::unmarshal(&under, &mut any, &[]).expect("v2 10000 levels");
+            let over = nested(10001, object);
+            let e = unmarshal::<Value>(&over).unwrap_err().to_string();
+            assert!(e.contains("exceeded max depth"), "v1 10001 levels: {e}");
+            let e = json::v2::unmarshal(&over, &mut any, &[])
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("exceeded max depth"), "v2 10001 levels: {e}");
+        }
+    });
+}
+
 #[test]
 fn float_formatting_follows_go() {
     for (f, want) in [
