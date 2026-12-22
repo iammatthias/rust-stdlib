@@ -6,10 +6,13 @@ use std::io::{self, BufRead, Write};
 
 fn main() -> io::Result<()> {
     // Documents nested to Go's depth limit of 10000 need more than the
-    // default stack of a spawned thread.
+    // default stack of a spawned thread, and a decode budget to match it.
     std::thread::Builder::new()
         .stack_size(256 << 20)
-        .spawn(run)
+        .spawn(|| {
+            rust_stdlib::encoding::json::set_max_decode_stack(240 << 20);
+            run()
+        })
         .expect("spawn")
         .join()
         .expect("probe thread")
