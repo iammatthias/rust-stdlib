@@ -64,6 +64,10 @@ pub(crate) const ERR_TIMEOUT: &str = "net/http: timeout awaiting response header
 const ERR_CANNOT_REWIND: ErrorString =
     ErrorString("net/http: cannot rewind body after connection loss");
 const ERR_KEEP_ALIVES_DISABLED: &str = "http: putIdleConn: keep alives disabled";
+const ERR_SERVER_CLOSED_IDLE: &str = "http: server closed idle connection";
+const ERR_READ_LOOP_EXITING: &str = "http: persistConn.readLoop exiting";
+const ERR_CLIENT_CONN_CLOSED: &str = "ClientConn closed";
+const ERR_CALLER_OWNS_CONN: &str = "read loop ending; caller owns writable underlying conn";
 const ERR_TLS_BACKEND: ErrorString = ErrorString(
     "http: https requests need Transport.TLSClientConfig from a TLS backend (rust-stdlib-tls)",
 );
@@ -881,6 +885,9 @@ fn validate_headers(h: &Header) -> String {
 enum RtError {
     NothingWritten(BoxError),
     ReadFromServer(BoxError),
+    /// Go's `errServerClosedIdle`: the connection's reader saw the server
+    /// close it while it was idle.
+    ServerClosedIdle,
     Other(BoxError),
 }
 impl RtError {
@@ -888,6 +895,7 @@ impl RtError {
         match self {
             RtError::NothingWritten(e) | RtError::Other(e) => e,
             RtError::ReadFromServer(e) => e,
+            RtError::ServerClosedIdle => ERR_SERVER_CLOSED_IDLE.into(),
         }
     }
 }
@@ -895,6 +903,7 @@ impl fmt::Display for RtError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             RtError::NothingWritten(e) | RtError::Other(e) | RtError::ReadFromServer(e) => e.fmt(f),
+            RtError::ServerClosedIdle => f.write_str(ERR_SERVER_CLOSED_IDLE),
         }
     }
 }
@@ -905,6 +914,19 @@ struct ReadTrackingBody {
     inner: Body,
     did_read: Arc<AtomicBool>,
     did_close: Arc<AtomicBool>,
+}
+impl ReadTrackingBody {
+    /// Go's `isKnownInMemoryReader` looks through a `readTrackingBody`, so
+    /// the wrapped body keeps its in-memory mark.
+    fn wrap(inner: Body, did_read: Arc<AtomicBool>, did_close: Arc<AtomicBool>) -> Body {
+        let in_memory = inner.is_in_memory();
+        Body::new(ReadTrackingBody {
+            inner,
+            did_read,
+            did_close,
+        })
+        .with_in_memory(in_memory)
+    }
 }
 impl Read for ReadTrackingBody {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
@@ -933,11 +955,11 @@ fn setup_rewind_body(req: &Request) -> Tracked {
             let did_read = Arc::new(AtomicBool::new(false));
             let did_close = Arc::new(AtomicBool::new(false));
             let mut r = req.clone();
-            r.body = Some(Body::new(ReadTrackingBody {
-                inner: b.clone(),
-                did_read: did_read.clone(),
-                did_close: did_close.clone(),
-            }));
+            r.body = Some(ReadTrackingBody::wrap(
+                b.clone(),
+                did_read.clone(),
+                did_close.clone(),
+            ));
             Tracked {
                 req: r,
                 did_read: Some(did_read),
@@ -969,11 +991,11 @@ fn rewind_body(t: Tracked) -> Result<Tracked, BoxError> {
     let did_read = Arc::new(AtomicBool::new(false));
     let did_close = Arc::new(AtomicBool::new(false));
     let mut r = t.req.clone();
-    r.body = Some(Body::new(ReadTrackingBody {
-        inner: body,
-        did_read: did_read.clone(),
-        did_close: did_close.clone(),
-    }));
+    r.body = Some(ReadTrackingBody::wrap(
+        body,
+        did_read.clone(),
+        did_close.clone(),
+    ));
     Ok(Tracked {
         req: r,
         did_read: Some(did_read),
@@ -1311,6 +1333,14 @@ struct PcMut {
     idle_at: Option<Instant>,
     reserved: bool,
     in_flight: bool,
+    /// The request waiting for this connection's next response (Go's
+    /// `numExpectedResponses`). The reader takes it when the first byte
+    /// arrives; finding none means the server spoke while the connection
+    /// was idle.
+    waiting: Option<ResponseWaiter>,
+    /// The `ClientConn` that owns this connection was dropped while a
+    /// response was in flight; the connection closes once that ends.
+    orphaned: bool,
 }
 type BoxedCause = Arc<dyn std::error::Error + Send + Sync>;
 
@@ -1328,6 +1358,13 @@ struct PersistConn {
     read_limit: Arc<AtomicI64>,
     write_err: Mutex<Option<Receiver<Result<(), SharedError>>>>,
     is_client_conn: bool,
+}
+
+/// Hands the reader's first-byte peek to a request, and takes back whether
+/// to peek for the next response once that request is done with the body.
+struct ResponseWaiter {
+    peeked: Sender<Result<(), BoxError>>,
+    keep_reading: Receiver<bool>,
 }
 
 struct PcReader {
@@ -1388,20 +1425,108 @@ impl PersistConn {
     }
 
     fn close(&self, reason: &str) {
-        let mut g = lock(&self.mu);
-        self.close_locked(&mut g, reason);
+        let closed = self.mark_closed(&mut lock(&self.mu), reason);
+        self.closed_conn_done(closed);
     }
-    fn close_locked(&self, g: &mut PcMut, reason: &str) {
-        if g.closed.is_none() {
-            g.closed = Some(reason.to_owned());
+    /// Go's `closeLocked`, without its `decConnsPerHost`: that locks the
+    /// pool, which holds its own lock while it locks `mu`, so callers pass
+    /// the result to [`Self::closed_conn_done`] once `mu` is released.
+    fn mark_closed(&self, g: &mut PcMut, reason: &str) -> bool {
+        if g.closed.is_some() {
+            return false;
+        }
+        g.closed = Some(reason.to_owned());
+        if reason != ERR_CALLER_OWNS_CONN {
             let _ = self.conn.close();
+        }
+        true
+    }
+    fn closed_conn_done(&self, closed: bool) {
+        if closed {
             self.core.dec_conns_per_host(&self.key);
         }
     }
+
+    /// Go's `persistConn.readLoop`, cut down to its first-byte peek: the
+    /// round trip reads the response itself once the peek hands it over.
+    /// Peeking while idle is how a server's close is seen before a request
+    /// is written into the dead connection.
+    fn read_loop(self: Arc<Self>) {
+        loop {
+            let peeked = {
+                let mut br = self.br.lock();
+                let (buf, err) = br.peek_available(1);
+                if buf.is_empty() {
+                    Err(err.unwrap_or_else(crate::io::eof))
+                } else {
+                    Ok(())
+                }
+            };
+            let mut g = lock(&self.mu);
+            let Some(waiter) = g.waiting.take() else {
+                let closed = self.peek_fail_locked(&mut g, peeked.err());
+                drop(g);
+                self.closed_conn_done(closed);
+                self.core.remove_idle(&self);
+                return;
+            };
+            drop(g);
+            let peeked = peeked.map_err(|e| -> BoxError {
+                if crate::io::is_eof(&e) {
+                    Box::new(super::header::ERR_EOF)
+                } else {
+                    Box::new(e)
+                }
+            });
+            let failed = peeked.is_err();
+            if waiter.peeked.send(peeked).is_err() || failed {
+                break;
+            }
+            match waiter.keep_reading.recv() {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(_) => break,
+            }
+        }
+        self.close(ERR_READ_LOOP_EXITING);
+        self.core.remove_idle(&self);
+    }
+
+    /// Go's `readLoopPeekFailLocked`: the peek returned while no request was
+    /// waiting for a response. Reports whether it closed the connection.
+    fn peek_fail_locked(&self, g: &mut PcMut, peek_err: Option<io::Error>) -> bool {
+        if g.closed.is_some() {
+            return false;
+        }
+        let n = self.br.buffered();
+        if n > 0 {
+            let mut br = self.br.lock();
+            let (buf, _) = br.peek_available(n);
+            if is_408_message(buf) {
+                drop(br);
+                return self.mark_closed(g, ERR_SERVER_CLOSED_IDLE);
+            }
+            crate::log::printf(format_args!(
+                "Unsolicited response received on idle HTTP channel starting with {}; err={}",
+                crate::strconv::quote(buf),
+                peek_err
+                    .as_ref()
+                    .map_or_else(|| "<nil>".to_owned(), ToString::to_string)
+            ));
+        }
+        match peek_err {
+            Some(e) if crate::io::is_eof(&e) => self.mark_closed(g, ERR_SERVER_CLOSED_IDLE),
+            None => self.mark_closed(g, "readLoopPeekFailLocked: %!w(<nil>)"),
+            Some(e) => self.mark_closed(g, &format!("readLoopPeekFailLocked: {e}")),
+        }
+    }
     fn cancel_request(&self, err: BoxedCause) {
-        let mut g = lock(&self.mu);
-        g.canceled_err = Some(err);
-        self.close_locked(&mut g, "net/http: request canceled");
+        let closed = {
+            let mut g = lock(&self.mu);
+            g.canceled_err = Some(err);
+            self.mark_closed(&mut g, "net/http: request canceled")
+        };
+        self.closed_conn_done(closed);
     }
 
     /// Go's `wroteRequest`: did the writer finish successfully? Waits a
@@ -1427,7 +1552,7 @@ impl PersistConn {
         if !req.is_replayable() {
             return false;
         }
-        matches!(err, RtError::ReadFromServer(_))
+        matches!(err, RtError::ReadFromServer(_) | RtError::ServerClosedIdle)
     }
 
     fn map_error(&self, start_written: i64, err: RtError) -> RtError {
@@ -1435,6 +1560,7 @@ impl PersistConn {
             return RtError::Other(Box::new(ArcError(c)));
         }
         match err {
+            RtError::ServerClosedIdle => err,
             // Go reports the underlying error of a failed read from the server.
             RtError::ReadFromServer(e) => {
                 if self.nwrite.load(Ordering::SeqCst) == start_written {
@@ -1494,6 +1620,23 @@ impl PersistConn {
         }
 
         let start_written = self.nwrite.load(Ordering::SeqCst);
+        let (peeked_tx, peeked) = channel();
+        let (keep_reading, keep_reading_rx) = channel();
+        {
+            let mut g = lock(&self.mu);
+            // A closed connection has no reader left to answer.
+            if let Some(reason) = g.closed.clone() {
+                drop(g);
+                if reason == ERR_SERVER_CLOSED_IDLE {
+                    return Err(self.map_error(start_written, RtError::ServerClosedIdle));
+                }
+                return Err(self.map_error(start_written, RtError::Other(reason.into())));
+            }
+            g.waiting = Some(ResponseWaiter {
+                peeked: peeked_tx,
+                keep_reading: keep_reading_rx,
+            });
+        }
         // Cancellation: closing the connection unblocks the read below.
         let pc_for_cancel = self.clone();
         let stop = treq.ctx.after_func({
@@ -1548,6 +1691,10 @@ impl PersistConn {
                     Ok(()) => bw.flush().map_err(|e| Box::new(e) as BoxError),
                     Err(e) => Err(e),
                 };
+                // Dropping a BufWriter flushes it, which would write again
+                // into a connection that already failed; Go's bufio.Writer
+                // keeps its first error.
+                drop(bw.into_parts());
                 let outcome = res.map_err(|e| SharedError(Arc::from(e)));
                 if let Err(e) = &outcome {
                     *lock(&treq_err2) = Some(e.to_string());
@@ -1572,7 +1719,7 @@ impl PersistConn {
 
         // Read the response head (skipping 1xx).
         self.core_set_read_limit();
-        let head = self.read_response_head(treq, continue_tx);
+        let head = self.read_response_head(treq, &peeked, continue_tx);
         self.read_limit.store(i64::MAX, Ordering::SeqCst);
         let _ = self.conn.set_read_deadline(&Time::default());
         let mut resp = match head {
@@ -1621,6 +1768,7 @@ impl PersistConn {
             writer: Mutex::new(writer_thread),
             done: AtomicBool::new(false),
             trace: treq.trace.clone(),
+            keep_reading: Mutex::new(Some(keep_reading)),
         });
         resp.tls = self.tls_state.clone();
 
@@ -1670,20 +1818,13 @@ impl PersistConn {
     fn read_response_head(
         &self,
         treq: &TransportRequest,
+        peeked: &Receiver<Result<(), BoxError>>,
         mut continue_tx: Option<Sender<bool>>,
     ) -> Result<Response, RtError> {
-        // Peek the first byte so an idle-connection EOF is told apart from a
-        // malformed response.
-        {
-            let mut br = self.br.lock();
-            let (buf, err) = br.peek_available(1);
-            if buf.is_empty() {
-                let e: BoxError = match err {
-                    Some(e) if !crate::io::is_eof(&e) => Box::new(e),
-                    _ => Box::new(super::header::ERR_EOF),
-                };
-                return Err(RtError::ReadFromServer(e));
-            }
+        match peeked.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(RtError::ReadFromServer(e)),
+            Err(_) => return Err(RtError::ReadFromServer(Box::new(super::header::ERR_EOF))),
         }
         if let Some(hook) = treq
             .trace
@@ -1783,6 +1924,9 @@ impl PersistConn {
         if self.is_client_conn {
             let mut g = lock(&self.mu);
             g.in_flight = false;
+            if g.orphaned {
+                return Err(ERR_CLIENT_CONN_CLOSED);
+            }
             return Ok(());
         }
         self.core.put_idle(self.clone())
@@ -1798,6 +1942,9 @@ struct BodyState {
     writer: Mutex<Option<std::thread::JoinHandle<()>>>,
     done: AtomicBool,
     trace: Option<Arc<ClientTrace>>,
+    /// Tells the connection's reader whether to peek for the next response.
+    /// Dropping it unsent closes the connection.
+    keep_reading: Mutex<Option<Sender<bool>>>,
 }
 const MAX_POST_CLOSE_READ_BYTES: i64 = 256 << 10;
 
@@ -1814,14 +1961,23 @@ impl BodyState {
         if let Some(t) = lock(&self.writer).take() {
             let _ = t.join();
         }
+        let keep_reading = lock(&self.keep_reading).take();
+        let send = |more: bool| {
+            if let Some(tx) = &keep_reading {
+                let _ = tx.send(more);
+            }
+        };
         if caller_owns_conn {
-            // The Response body owns the connection (protocol switch).
+            // The Response body owns the connection (protocol switch): it
+            // is closed to requests but its socket stays open.
+            self.pc.close(ERR_CALLER_OWNS_CONN);
+            send(false);
             return;
         }
         if !reusable {
-            let reason = "http: persistConn.readLoop exiting";
-            self.pc.close(reason);
+            self.pc.close(ERR_READ_LOOP_EXITING);
         }
+        send(reusable);
         (self.cancel)(Some(Arc::new(ErrorString("net/http: request completed"))));
     }
 }
@@ -1940,6 +2096,7 @@ impl super::body::BodyWriter for SwitchedWriter {
 fn rt_error_is_timeout(e: &RtError) -> bool {
     let inner: &BoxError = match e {
         RtError::NothingWritten(e) | RtError::ReadFromServer(e) | RtError::Other(e) => e,
+        RtError::ServerClosedIdle => return false,
     };
     let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(&**inner);
     while let Some(err) = cur {
@@ -2104,13 +2261,22 @@ impl Core {
                 pool = lock(&self.pool);
                 continue;
             }
-            if pc.is_broken() || !idle_conn_healthy(&pc) {
-                drop(pool);
-                pc.close("http: server closed idle connection");
-                pool = lock(&self.pool);
+            if pc.is_broken() {
                 continue;
             }
             return Some(pc);
+        }
+    }
+
+    /// Go's `removeIdleConn`.
+    fn remove_idle(&self, pc: &Arc<PersistConn>) {
+        let mut pool = lock(&self.pool);
+        pool.lru.retain(|c| !Arc::ptr_eq(c, pc));
+        if let Some(list) = pool.idle.get_mut(&pc.key) {
+            list.retain(|c| !Arc::ptr_eq(c, pc));
+            if list.is_empty() {
+                pool.idle.remove(&pc.key);
+            }
         }
     }
 
@@ -2547,7 +2713,7 @@ impl Core {
             },
             size,
         );
-        Ok(Dialed::H1(Arc::new(PersistConn {
+        let pc = Arc::new(PersistConn {
             core: self.clone(),
             key: cm.key(),
             conn,
@@ -2564,7 +2730,10 @@ impl Core {
             read_limit,
             write_err: Mutex::new(None),
             is_client_conn,
-        })))
+        });
+        let reader = pc.clone();
+        std::thread::spawn(move || reader.read_loop());
+        Ok(Dialed::H1(pc))
     }
 }
 
@@ -2578,23 +2747,10 @@ impl fmt::Display for ProxyConnectError {
 }
 impl std::error::Error for ProxyConnectError {}
 
-/// A pooled connection must have nothing buffered and not be at EOF.
-fn idle_conn_healthy(pc: &PersistConn) -> bool {
-    if pc.br.buffered() > 0 {
-        return false;
-    }
-    if pc.saw_eof.load(Ordering::SeqCst) {
-        return false;
-    }
-    // A zero-length deadline makes a healthy idle socket report a timeout.
-    let _ = pc.conn.set_read_deadline(&time::unix(1, 0));
-    let mut b = [0u8; 1];
-    let res = pc.conn.read(&mut b);
-    let _ = pc.conn.set_read_deadline(&Time::default());
-    match res {
-        Err(e) => net::error::Error::timeout(&e),
-        Ok(_) => false,
-    }
+/// Go's `is408Message`: whether `buf` starts an HTTP 408 Request Timeout
+/// response.
+fn is_408_message(buf: &[u8]) -> bool {
+    buf.len() >= 12 && buf.starts_with(b"HTTP/1.") && &buf[8..12] == b" 408"
 }
 
 fn connect_tunnel(
@@ -2771,7 +2927,7 @@ enum ClientConnInner {
 impl ClientConn {
     pub fn close(&self) -> Result<(), BoxError> {
         match &self.inner {
-            ClientConnInner::H1(pc) => pc.close("ClientConn closed"),
+            ClientConnInner::H1(pc) => pc.close(ERR_CLIENT_CONN_CLOSED),
             ClientConnInner::H2(cc) => cc.close(),
         }
         self.maybe_run_state_hook();
@@ -2953,8 +3109,18 @@ impl ClientConn {
 }
 
 impl Drop for ClientConn {
+    /// The connection's reader thread keeps it open, so dropping the last
+    /// handle closes it, as Close does; a response still being read keeps
+    /// it until that response ends.
     fn drop(&mut self) {
-        let _ = &self.core;
+        if let ClientConnInner::H1(pc) = &self.inner {
+            let closed = {
+                let mut g = lock(&pc.mu);
+                g.orphaned = g.in_flight;
+                !g.in_flight && pc.mark_closed(&mut g, ERR_CLIENT_CONN_CLOSED)
+            };
+            pc.closed_conn_done(closed);
+        }
     }
 }
 
@@ -3109,3 +3275,7 @@ fn _unused(_: &Url, _: Option<Mutex<()>>, _: Option<&Header>, _: bool) {
     let _ = basic_auth;
     let _ = time::SECOND;
 }
+
+#[cfg(test)]
+#[path = "transport_test.rs"]
+mod transport_test;

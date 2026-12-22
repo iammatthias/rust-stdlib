@@ -10,6 +10,8 @@
 //	D kind,args...        dates and versions: T text | V text
 //	F ...                 FileServer / ServeContent transcripts
 //	L ...                 client redirect-policy transcripts
+//	I spec                client requests to a server that closes each
+//	                      connection after k responses
 package main
 
 import (
@@ -122,6 +124,8 @@ func handle(line string) (result string) {
 		return corsOp(f)
 	case "L":
 		return redirectOp(f)
+	case "I":
+		return idleOp(f)
 	}
 	return "UNKNOWN"
 }
@@ -921,4 +925,100 @@ func corsOp(f []string) string {
 		res = append(res, hex.EncodeToString([]byte(strconv.Itoa(rec.Code)+"\x00"+rec.Body.String())))
 	}
 	return strings.Join(res, " ")
+}
+
+// idleOp sends requests through a default Transport to a raw server that
+// answers k requests on each connection and then ends it: with a bare close
+// ("eof"), after an unsolicited 408 ("408"), or after junk bytes ("junk").
+// Before a request that follows a close, the client waits for the server to
+// have closed, so the Transport's idle connection reader sees it first. The
+// transcript is each request's outcome and the server's counts.
+func idleOp(f []string) string {
+	lines := strings.Split(string(unhex(f[0])), "\n")
+	var k int
+	var end string
+	fmt.Sscanf(lines[0], "k=%d end=%s", &k, &end)
+	reqs := lines[1:]
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		panic(err)
+	}
+	defer ln.Close()
+	addr := ln.Addr().String()
+	closed := make(chan struct{}, len(reqs)+1)
+	var mu sync.Mutex
+	conns, served := 0, 0
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			conns++
+			ci := conns
+			mu.Unlock()
+			br := bufio.NewReader(c)
+			for ri := 1; ri <= k; ri++ {
+				req, err := http.ReadRequest(br)
+				if err != nil {
+					break
+				}
+				io.Copy(io.Discard, req.Body)
+				mu.Lock()
+				served++
+				mu.Unlock()
+				body := fmt.Sprintf("c%dr%d", ci, ri)
+				resp := fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n", len(body))
+				if req.Method != "HEAD" {
+					resp += body
+				}
+				c.Write([]byte(resp))
+			}
+			switch end {
+			case "408":
+				c.Write([]byte("HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+			case "junk":
+				c.Write([]byte("junk\r\n"))
+			}
+			c.Close()
+			closed <- struct{}{}
+		}
+	}()
+	tr := &http.Transport{}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{Transport: tr}
+	var out []string
+	for i, line := range reqs {
+		if i > 0 && i%k == 0 {
+			// A failed request leaves its connection short of k, so
+			// the server may never close it.
+			select {
+			case <-closed:
+			case <-time.After(2 * time.Second):
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+		method, body, _ := strings.Cut(line, "\t")
+		var rb io.Reader
+		if body != "-" {
+			rb = strings.NewReader(body)
+		}
+		req, err := http.NewRequest(method, "http://"+addr+"/", rb)
+		if err != nil {
+			panic(err)
+		}
+		res, err := client.Do(req)
+		if err != nil {
+			out = append(out, "err "+strings.ReplaceAll(err.Error(), addr, "S"))
+			continue
+		}
+		b, err := io.ReadAll(res.Body)
+		res.Body.Close()
+		out = append(out, fmt.Sprintf("%d %q %v", res.StatusCode, b, err))
+	}
+	mu.Lock()
+	out = append(out, fmt.Sprintf("conns=%d served=%d", conns, served))
+	mu.Unlock()
+	return hex.EncodeToString([]byte(strings.Join(out, "\n")))
 }
