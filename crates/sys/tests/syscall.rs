@@ -11,6 +11,10 @@ use rust_stdlib_sys::syscall::{self as sc, Errno, Signal};
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 
+// Tests run on parallel threads, so a just-closed number can already belong
+// to another test's file; closing it again aborts the process (IO safety).
+const NEVER_OPEN: isize = i32::MAX as isize;
+
 #[rustfmt::skip]
 #[path = "syscall_expected/mod.rs"]
 mod expected;
@@ -530,8 +534,8 @@ fn pipe_read_write() {
     sc::close(d).unwrap();
     sc::close(p[0]).unwrap();
     sc::close(p[1]).unwrap();
-    assert_eq!(sc::close(p[1]), Err(sc::EBADF));
-    assert_eq!(sc::read(p[1], &mut buf), Err(sc::EBADF));
+    assert_eq!(sc::close(NEVER_OPEN), Err(sc::EBADF));
+    assert_eq!(sc::read(NEVER_OPEN, &mut buf), Err(sc::EBADF));
 }
 
 fn run_sh(script: &str, attr: Option<&sc::ProcAttr>) -> sc::WaitStatus {
@@ -1372,7 +1376,7 @@ mod darwin {
         sc::stat(&path, &mut lst).unwrap();
         assert_eq!((lst.ino, lst.dev), (st.ino, st.dev));
         sc::close(fd).unwrap();
-        assert_eq!(sc::close(fd), Err(sc::EBADF));
+        assert_eq!(sc::close(NEVER_OPEN), Err(sc::EBADF));
         sc::unlink(&path).unwrap();
         sc::rmdir(d).unwrap();
         assert_eq!(sc::stat(&path, &mut st), Err(sc::ENOENT));
