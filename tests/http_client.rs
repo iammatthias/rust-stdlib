@@ -925,3 +925,201 @@ fn request_body_read_error_keeps_its_type() {
         );
     }
 }
+
+type WriteFn = dyn Fn(&dyn net::Conn, &[u8]) -> Result<usize, net::NetError> + Send + Sync;
+
+/// Go's `writerFuncConn`: a connection whose writes go through `write`.
+struct WriterFuncConn {
+    conn: Box<dyn net::Conn>,
+    write: Box<WriteFn>,
+}
+impl net::Conn for WriterFuncConn {
+    fn read(&self, b: &mut [u8]) -> Result<usize, net::NetError> {
+        self.conn.read(b)
+    }
+    fn write(&self, b: &[u8]) -> Result<usize, net::NetError> {
+        (self.write)(&*self.conn, b)
+    }
+    fn close(&self) -> Result<(), net::NetError> {
+        self.conn.close()
+    }
+    fn local_addr(&self) -> Option<net::AddrRef> {
+        self.conn.local_addr()
+    }
+    fn remote_addr(&self) -> Option<net::AddrRef> {
+        self.conn.remote_addr()
+    }
+    fn set_deadline(&self, t: &time::Time) -> Result<(), net::NetError> {
+        self.conn.set_deadline(t)
+    }
+    fn set_read_deadline(&self, t: &time::Time) -> Result<(), net::NetError> {
+        self.conn.set_read_deadline(t)
+    }
+    fn set_write_deadline(&self, t: &time::Time) -> Result<(), net::NetError> {
+        self.conn.set_write_deadline(t)
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// Go's `TestRetryRequestsOnError`: a request that wrote nothing on a reused
+/// connection is retried on a new one when its body can be sent again.
+///
+/// Go's two `...SomeWritten` cases are not ported. They make `Write` return
+/// one byte together with the unexported `errServerClosedIdle`; a Rust
+/// `Conn::write` returns a count or an error, not both, and the sentinel
+/// reaches a round trip here only from the connection's own reader (see
+/// `post_after_server_closes_idle_connection_dials_again` in
+/// src/net/http/transport_test.rs). Go's `Retried.` line comes from a test
+/// hook this port has no counterpart for; the second `Dial` shows the retry.
+#[test]
+fn retry_requests_on_error() {
+    struct Case {
+        name: &'static str,
+        method: &'static str,
+        body: Option<&'static str>,
+        req_string: &'static str,
+    }
+    let cases = [
+        Case {
+            name: "NothingWrittenNoBody",
+            method: "DELETE",
+            body: None,
+            req_string: "DELETE / HTTP/1.1\r\nHost: fake.golang\r\nUser-Agent: Go-http-client/1.1\r\nAccept-Encoding: gzip\r\n\r\n",
+        },
+        Case {
+            name: "NothingWrittenGetBody",
+            method: "POST",
+            body: Some("foo\n"),
+            req_string: "POST / HTTP/1.1\r\nHost: fake.golang\r\nUser-Agent: Go-http-client/1.1\r\nContent-Length: 4\r\nAccept-Encoding: gzip\r\n\r\nfoo\n",
+        },
+    ];
+    for tc in cases {
+        let log = Arc::new(Mutex::new(String::new()));
+        let logf = {
+            let log = log.clone();
+            move |line: String| {
+                let mut l = log.lock().unwrap();
+                l.push_str(&line);
+                l.push('\n');
+            }
+        };
+        let handler_log = logf.clone();
+        let srv = Srv::start(handler_func(move |w, _| {
+            handler_log("Handler".into());
+            w.header().set("X-Status", "ok");
+        }));
+        let writes = Arc::new(AtomicUsize::new(0));
+        let addr = srv.addr.clone();
+        let dial_log = logf.clone();
+        let t = Transport {
+            dial: Some(Arc::new(move |network, _| {
+                dial_log("Dial".into());
+                let conn = net::dial(network, &addr)?;
+                let writes = writes.clone();
+                let write_log = dial_log.clone();
+                Ok(Box::new(WriterFuncConn {
+                    conn,
+                    write: Box::new(move |c, p| {
+                        if writes.fetch_add(1, Ordering::SeqCst) + 1 == 2 {
+                            write_log("intentional write failure".into());
+                            return Err(net::NetError::other("second write fails"));
+                        }
+                        write_log(format!("Write({:?})", String::from_utf8_lossy(p)));
+                        c.write(p)
+                    }),
+                }) as Box<dyn net::Conn>)
+            })),
+            ..Transport::default()
+        };
+        let c = Client {
+            transport: Some(Arc::new(t)),
+            ..Client::default()
+        };
+        for i in 0..3 {
+            let mut req = Request::new(tc.method, "http://fake.golang").unwrap();
+            if let Some(b) = tc.body {
+                req = req.with_body(http::RequestBody::from(b));
+            }
+            let res = c.do_request(req).unwrap_or_else(|e| {
+                panic!("{}: i={i}: {e}; log:\n{}", tc.name, log.lock().unwrap())
+            });
+            res.body.unwrap().close().unwrap();
+        }
+        let want = format!(
+            "Dial\nWrite({0:?})\nHandler\nintentional write failure\nDial\nWrite({0:?})\nHandler\nWrite({0:?})\nHandler\n",
+            tc.req_string
+        );
+        assert_eq!(*log.lock().unwrap(), want, "{}", tc.name);
+    }
+}
+
+/// Go's `TestTransportIssue10457`: a keep-alive response with no body whose
+/// server then closes the connection at once. The response arrives, and the
+/// connection's reader sees the close without hanging.
+#[test]
+fn transport_issue_10457() {
+    let srv = Srv::start(handler_func(|w, _| {
+        let mut hj = http::ResponseController::new(w).hijack().unwrap();
+        hj.writer
+            .write_all(b"HTTP/1.1 200 OK\r\nFoo: Bar\r\nContent-Length: 0\r\n\r\n")
+            .unwrap();
+        hj.writer.flush().unwrap();
+        let _ = hj.conn.close();
+    }));
+    let c = no_proxy_client();
+    let res = c.get(&srv.url("/")).unwrap();
+    assert_eq!(res.header.get("Foo").unwrap_or(""), "Bar");
+    res.body.unwrap().close().unwrap();
+}
+
+/// Dropping an HTTP/1 `ClientConn` closes its connection, after the body of
+/// a response still being read.
+#[test]
+fn dropped_client_conn_closes_its_connection() {
+    let closed = Arc::new(AtomicUsize::new(0));
+    let c2 = closed.clone();
+    let srv = Srv::start_with(
+        handler_func(|w, _| {
+            let _ = w.write_string("cc");
+        }),
+        move |s| {
+            s.conn_state = Some(Arc::new(move |_, st| {
+                if st == http::STATE_CLOSED {
+                    c2.fetch_add(1, Ordering::SeqCst);
+                }
+            }));
+        },
+    );
+    let wait_closed = |n: usize| {
+        let start = std::time::Instant::now();
+        while closed.load(Ordering::SeqCst) < n {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "the server saw {} of {n} connections close",
+                closed.load(Ordering::SeqCst)
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let t = Transport::default();
+    let req = Request::new("GET", &srv.url("/")).unwrap();
+
+    let cc = t
+        .client_conn(&Context::background(), "http", &srv.addr)
+        .unwrap();
+    assert_eq!(body_text(&cc.round_trip(&req).unwrap()), "cc");
+    drop(cc);
+    wait_closed(1);
+
+    let cc = t
+        .client_conn(&Context::background(), "http", &srv.addr)
+        .unwrap();
+    let resp = cc.round_trip(&req).unwrap();
+    drop(cc);
+    thread::sleep(Duration::from_millis(50));
+    assert_eq!(closed.load(Ordering::SeqCst), 1, "closed under a live body");
+    assert_eq!(body_text(&resp), "cc");
+    wait_closed(2);
+}

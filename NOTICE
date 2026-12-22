@@ -10,8 +10,9 @@ port the logic of Go's src/net/http/{pattern,routing_tree,fs,transfer,cookie,cli
 transport,clientconn,filetransport,server,csrf,request,response,header,responsecontroller}.go
 and src/net/http/httputil/{reverseproxy,persist}.go; src/net/http/httptest/mod.rs
 ports httptest/{recorder,httptest}.go; vendored golang.org/x/net/http/httpproxy supplies the
-proxy-environment rules in transport.rs. tools/http_oracle.go drives the same packages in
-Go for tools/http_check.py.
+proxy-environment rules in transport.rs. tests/http_client.rs and
+src/net/http/transport_test.rs port cases of Go's transport_test.go. tools/http_oracle.go
+drives the same packages in Go for tools/http_check.py.
 
 src/image/jpeg ports Go's src/image/jpeg/{reader,scan,huffman,dct,writer}.go: the decoder
 state machine, marker handling and leniencies, the Huffman look-up decoder, the fixed-point

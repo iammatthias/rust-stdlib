@@ -273,3 +273,15 @@ Initial release: parity with Go 1.27's standard library.
   (`json::set_max_decode_stack`, 1 MiB by default) and fails with Go's
   "exceeded max depth" error once it is used. The parsed v1 tree is dropped
   without recursing.
+- `net::http::Transport` no longer sends a request into a pooled connection
+  the server has closed. Each HTTP/1 connection now has a reader thread, as
+  Go's `persistConn.readLoop` does: it peeks for the first byte of the next
+  response, and a close or unsolicited bytes while the connection is idle
+  remove it from the pool, so the next request dials. The old check read the
+  socket under an already-expired deadline, which reports a timeout without
+  reading, so every idle connection passed. A POST 6.5 s after the last
+  response from a Node server (5 s keep-alive timeout) failed with `EOF`.
+  A request that finds its connection already closed by the server is
+  retried when it is replayable (Go's `errServerClosedIdle`). A failed
+  request write is no longer flushed a second time, and a request body that
+  is known to be in memory goes out with its headers in one write, as in Go.
