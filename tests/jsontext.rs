@@ -252,11 +252,12 @@ fn decoder_stream() {
 
 #[test]
 fn nesting_limit() {
-    // 10000 levels are allowed, 10001 are not; the recursion needs a stack
-    // bigger than a test thread's.
+    // 10000 levels are allowed, 10001 are not; the recursion needs a stack,
+    // and a stack budget, bigger than a test thread's.
     std::thread::Builder::new()
         .stack_size(128 << 20)
         .spawn(|| {
+            rust_stdlib::encoding::json::set_max_decode_stack(120 << 20);
             let ok = format!("{}{}", "[".repeat(10000), "]".repeat(10000));
             assert!(Value::from(ok.as_str()).is_valid(&[]));
             let deep = "[".repeat(10001);

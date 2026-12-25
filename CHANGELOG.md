@@ -264,6 +264,15 @@ Initial release: parity with Go 1.27's standard library.
   `format` tag option selects Go's layouts and
   `unix`/`unixmilli`/`unixmicro`/`unixnano` for `Time`, and `units`, `sec`,
   `milli`, `micro`, `nano` and `iso8601` for `Duration`. `MarshalTo` gains `has_is_zero_method` and `is_zero_field`.
+- `encoding::json` no longer aborts the process on deeply nested input.
+  Go's decoders recurse once per level and allow 10000 levels on a goroutine
+  stack that grows; 3000 levels (6 KB of `[`) overflowed a 2 MiB Rust thread
+  stack in v1 `unmarshal`, `Decoder::decode`, v2 `unmarshal` into
+  `jsontext::Value` and jsontext's `Decoder::read_value`, and 10000 in v2
+  into `Any`. Each recursive step now checks a per-thread stack budget
+  (`json::set_max_decode_stack`, 1 MiB by default) and fails with Go's
+  "exceeded max depth" error once it is used. The parsed v1 tree is dropped
+  without recursing.
 - `net::http::Transport` no longer sends a request into a pooled connection
   the server has closed. Each HTTP/1 connection now has a reader thread, as
   Go's `persistConn.readLoop` does: it peeks for the first byte of the next

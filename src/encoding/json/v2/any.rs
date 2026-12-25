@@ -17,6 +17,7 @@ use crate::encoding::json::jsontext::{
     self, Decoder, Encoder, Error, Value, ValueFlags, KIND_BEGIN_ARRAY, KIND_BEGIN_OBJECT,
     KIND_FALSE, KIND_NULL, KIND_NUMBER, KIND_STRING, KIND_TRUE,
 };
+use crate::encoding::json::stack::Frame;
 
 /// A dynamically typed JSON value: Go's `any` as `encoding/json` fills it
 /// (`nil`, `bool`, `float64`, `string`, `[]any`, `map[string]any`).
@@ -231,6 +232,9 @@ impl UnmarshalFrom for Value {
 /// `unmarshalValueAny`: reads one value into a new `any`, returning what was
 /// read even when it fails.
 fn unmarshal_value_any(dec: &mut Decoder<'_>) -> (Any, Option<Error>) {
+    let Some(_frame) = Frame::enter() else {
+        return (Any::Null, Some(dec.s.max_depth_error()));
+    };
     match dec.peek_kind() {
         KIND_BEGIN_OBJECT => unmarshal_object_any(dec),
         KIND_BEGIN_ARRAY => unmarshal_array_any(dec),
