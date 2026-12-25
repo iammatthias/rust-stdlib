@@ -4,7 +4,7 @@ Surface: every exported symbol of the in-scope Go go1.27.1 packages (linux/amd64
 
 Regenerate with `python3 tools/api_parity.py`.
 
-**9746 / 9746 symbols accounted for (100.0%)**: 9326 mapped (0 unreviewed bootstrap guesses, 0 with known behaviour differences), 420 documented deviations, 0 missing.
+**9746 / 9746 symbols accounted for (100.0%)**: 9319 mapped (0 unreviewed bootstrap guesses, 0 with known behaviour differences), 427 documented deviations, 0 missing.
 
 Packages: 149 complete, 0 partial, 0 planned, 31 out-of-scope.
 
@@ -65,8 +65,8 @@ Packages: 149 complete, 0 partial, 0 planned, 31 out-of-scope.
 | `encoding/csv` | complete | 32 | 0 | 0 | 0 | 0 | 32 |
 | `encoding/gob` | complete | 16 | 0 | 0 | 1 | 0 | 17 |
 | `encoding/hex` | complete | 15 | 0 | 0 | 0 | 0 | 15 |
-| `encoding/json` | complete | 73 | 0 | 0 | 9 | 0 | 82 |
-| `encoding/json/jsontext` | complete | 93 | 0 | 0 | 10 | 0 | 103 |
+| `encoding/json` | complete | 70 | 0 | 0 | 12 | 0 | 82 |
+| `encoding/json/jsontext` | complete | 89 | 0 | 0 | 14 | 0 | 103 |
 | `encoding/json/v2` | complete | 31 | 0 | 0 | 14 | 0 | 45 |
 | `encoding/pem` | complete | 7 | 0 | 0 | 0 | 0 | 7 |
 | `encoding/xml` | complete | 78 | 0 | 0 | 4 | 0 | 82 |
@@ -169,12 +169,12 @@ A combined code such as `a+b` counts toward each part. The meaning of each devia
 | `rustls-policy` | 75 |
 | `go-string-invalid-utf8` | 50 |
 | `reflection` | 29 |
+| `native-stack-recursion` | 20 |
 | `platform-float` | 17 |
 | `io-read-contract` | 12 |
 | `dependency-no-pq-hpke` | 11 |
 | `interface-assertion` | 11 |
 | `dependency-custom-curves` | 10 |
-| `native-stack-recursion` | 9 |
 | `default-budget` | 7 |
 | `go-runtime-header` | 7 |
 | `no-raw-memory` | 7 |

@@ -151,6 +151,21 @@ pub fn respond(line: &str) -> String {
             },
             Err(e) => fail(&e),
         },
+        "nest" => {
+            let n: usize = f[1].parse().expect("levels");
+            let mut v = Value::Null;
+            for i in 0..n {
+                v = if f[2] == "a" || (f[2] == "m" && i % 2 == 0) {
+                    Value::Array(vec![v])
+                } else {
+                    Value::object([("k", v)])
+                };
+            }
+            match json::marshal(&v) {
+                Ok(b) => ok(&b),
+                Err(e) => fail(&e),
+            }
+        }
         "tokens" | "decodes" => stream(f[0], f[1].parse().expect("chunk"), f[2] == "1", dec(f[3])),
         other => format!("err {} -", enc(format!("unknown op {other}").as_bytes())),
     }

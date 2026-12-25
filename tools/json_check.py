@@ -214,6 +214,8 @@ def main():
         reqs += [f"valid {h}", f"compact {h}", f"indent - 2020 {h}", f"indent 7072 09 {h}", f"html {h}", f"unmarshal {h}"]
     for d in json_gen.deep_documents():
         reqs += [f"valid {hx(d)}", f"compact {hx(d)}"]
+    for n in (9999, 10000, 10001):
+        reqs += [f"nest {n} {shape}" for shape in "aom"]
     total += compare("scanner", reqs)
     total += compare("stream", stream_requests())
     total += compare("unmarshal", unmarshal_requests(60), RUST_TYPED)
