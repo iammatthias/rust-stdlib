@@ -4,7 +4,7 @@ Surface: every exported symbol of the in-scope Go go1.27.1 packages (linux/amd64
 
 Regenerate with `python3 tools/api_parity.py`.
 
-**9746 / 9746 symbols accounted for (100.0%)**: 9328 mapped (0 unreviewed bootstrap guesses, 0 with known behaviour differences), 418 documented deviations, 0 missing.
+**9746 / 9746 symbols accounted for (100.0%)**: 9326 mapped (0 unreviewed bootstrap guesses, 0 with known behaviour differences), 420 documented deviations, 0 missing.
 
 Packages: 149 complete, 0 partial, 0 planned, 31 out-of-scope.
 
@@ -65,8 +65,8 @@ Packages: 149 complete, 0 partial, 0 planned, 31 out-of-scope.
 | `encoding/csv` | complete | 32 | 0 | 0 | 0 | 0 | 32 |
 | `encoding/gob` | complete | 16 | 0 | 0 | 1 | 0 | 17 |
 | `encoding/hex` | complete | 15 | 0 | 0 | 0 | 0 | 15 |
-| `encoding/json` | complete | 74 | 0 | 0 | 8 | 0 | 82 |
-| `encoding/json/jsontext` | complete | 94 | 0 | 0 | 9 | 0 | 103 |
+| `encoding/json` | complete | 73 | 0 | 0 | 9 | 0 | 82 |
+| `encoding/json/jsontext` | complete | 93 | 0 | 0 | 10 | 0 | 103 |
 | `encoding/json/v2` | complete | 31 | 0 | 0 | 14 | 0 | 45 |
 | `encoding/pem` | complete | 7 | 0 | 0 | 0 | 0 | 7 |
 | `encoding/xml` | complete | 78 | 0 | 0 | 4 | 0 | 82 |
@@ -174,6 +174,7 @@ A combined code such as `a+b` counts toward each part. The meaning of each devia
 | `dependency-no-pq-hpke` | 11 |
 | `interface-assertion` | 11 |
 | `dependency-custom-curves` | 10 |
+| `native-stack-recursion` | 9 |
 | `default-budget` | 7 |
 | `go-runtime-header` | 7 |
 | `no-raw-memory` | 7 |
@@ -193,7 +194,6 @@ A combined code such as `a+b` counts toward each part. The meaning of each devia
 | `closed-interface` | 3 |
 | `dependency-state-private` | 3 |
 | `fake-runtime` | 3 |
-| `native-stack-recursion` | 3 |
 | `panic-payload-clone` | 3 |
 | `runtime-memstats` | 3 |
 | `rusage-unavailable` | 3 |

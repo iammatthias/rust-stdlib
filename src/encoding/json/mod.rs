@@ -68,6 +68,7 @@ pub mod jsontext;
 mod map;
 mod options;
 mod scanner;
+mod stack;
 mod stream;
 pub mod v2;
 
@@ -96,6 +97,7 @@ pub use options::{
     parse_time_with_loose_rfc3339, report_errors_with_legacy_semantics,
     stringify_with_legacy_semantics, unmarshal_array_from_any_length, Options,
 };
+pub use stack::set_max_decode_stack;
 pub use stream::{Decoder, Delim, Encoder, Token};
 
 /// Every error this module returns. The entry points return the variant that
