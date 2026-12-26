@@ -52,7 +52,9 @@
       "rust": "rust_stdlib::encoding::json::Encoder"
     },
     "Encoder.Encode": {
-      "rust": "rust_stdlib::encoding::json::Encoder::encode"
+      "rust": "rust_stdlib::encoding::json::Encoder::encode",
+      "note": "Encoding recurses once per nesting level on the native thread stack, which is fixed-size in Rust (Go's grows on demand). Every recursive encoder (v1 Marshal, v2 Marshal and jsontext.Encoder.WriteValue) stops once it has used the per-thread budget of encoding::json::set_max_decode_stack, which decoding shares (default 1 MiB), and returns Go's 'exceeded max depth' error instead of aborting the process. Encoding takes more stack per level than decoding, so a value decoded near the budget can be refused when encoded again. Measured with the default in release: about 5000 levels for v1 Value, 340 to 400 for v2 any, 1900 for WriteValue; debug builds stop sooner (about 460, 70 to 80 and 330). Raise the budget on a thread with a larger stack to encode Go's full 10000 levels.",
+      "deviation": "native-stack-recursion"
     },
     "Encoder.SetEscapeHTML": {
       "rust": "rust_stdlib::encoding::json::Encoder::set_escape_html"
@@ -106,10 +108,14 @@
       "note": "reflect.Type is a Go-style type name; None is Go's nil type"
     },
     "Marshal": {
-      "rust": "rust_stdlib::encoding::json::marshal"
+      "rust": "rust_stdlib::encoding::json::marshal",
+      "note": "Encoding recurses once per nesting level on the native thread stack, which is fixed-size in Rust (Go's grows on demand). Every recursive encoder (v1 Marshal, v2 Marshal and jsontext.Encoder.WriteValue) stops once it has used the per-thread budget of encoding::json::set_max_decode_stack, which decoding shares (default 1 MiB), and returns Go's 'exceeded max depth' error instead of aborting the process. Encoding takes more stack per level than decoding, so a value decoded near the budget can be refused when encoded again. Measured with the default in release: about 5000 levels for v1 Value, 340 to 400 for v2 any, 1900 for WriteValue; debug builds stop sooner (about 460, 70 to 80 and 330). Raise the budget on a thread with a larger stack to encode Go's full 10000 levels.",
+      "deviation": "native-stack-recursion"
     },
     "MarshalIndent": {
-      "rust": "rust_stdlib::encoding::json::marshal_indent"
+      "rust": "rust_stdlib::encoding::json::marshal_indent",
+      "note": "Encoding recurses once per nesting level on the native thread stack, which is fixed-size in Rust (Go's grows on demand). Every recursive encoder (v1 Marshal, v2 Marshal and jsontext.Encoder.WriteValue) stops once it has used the per-thread budget of encoding::json::set_max_decode_stack, which decoding shares (default 1 MiB), and returns Go's 'exceeded max depth' error instead of aborting the process. Encoding takes more stack per level than decoding, so a value decoded near the budget can be refused when encoded again. Measured with the default in release: about 5000 levels for v1 Value, 340 to 400 for v2 any, 1900 for WriteValue; debug builds stop sooner (about 460, 70 to 80 and 330). Raise the budget on a thread with a larger stack to encode Go's full 10000 levels.",
+      "deviation": "native-stack-recursion"
     },
     "Marshaler": {
       "rust": "rust_stdlib::encoding::json::Marshaler"

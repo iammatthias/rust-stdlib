@@ -273,6 +273,13 @@ Initial release: parity with Go 1.27's standard library.
   (`json::set_max_decode_stack`, 1 MiB by default) and fails with Go's
   "exceeded max depth" error once it is used. The parsed v1 tree is dropped
   without recursing.
+- `encoding::json` encoding no longer aborts the process on deeply nested
+  values, including ones the decoder accepts: v2 `marshal` of the deepest
+  `Any` that decodes on a 2 MiB thread overflowed its stack. v1 `marshal`,
+  v2 `marshal` and jsontext's `Encoder::write_value` now check the same
+  per-thread stack budget as decoding and fail with Go's "exceeded max
+  depth" error once it is used. v1 `marshal` also stops at Go's 10000
+  levels, with Go's `SyntaxError` and offset; it had no limit.
 - `net::http::Transport` no longer sends a request into a pooled connection
   the server has closed. Each HTTP/1 connection now has a reader thread, as
   Go's `persistConn.readLoop` does: it peeks for the first byte of the next

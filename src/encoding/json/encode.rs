@@ -15,7 +15,8 @@ use super::{
     fields::{resolve, Field, FieldList},
     indent::{append_compact, append_indent},
     options::Flag,
-    Error, Map, MarshalerError, Number, Options, UnsupportedValueError, Value,
+    stack::Frame,
+    Error, Map, MarshalerError, Number, Options, SyntaxError, UnsupportedValueError, Value,
 };
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -113,7 +114,7 @@ pub fn serialize_struct<T: SerializeFields + ?Sized>(
 pub fn serialize_to_value<T: Serialize + ?Sized>(v: &T) -> Result<Value, Error> {
     let mut s = Serializer::new(false);
     v.serialize(&mut s)?;
-    super::decode::unmarshal_value_ordered(s.as_bytes())
+    super::decode::unmarshal_value_ordered(&s.finish()?)
 }
 
 /// Accumulates JSON output.
@@ -128,7 +129,16 @@ pub struct Serializer {
     /// Output position of `out[0]`, for errors found while encoding a field
     /// ahead of time.
     base: usize,
+    /// Arrays and objects open around the next value.
+    depth: usize,
+    /// Where an object was refused for its depth; [`Serializer::object`]
+    /// cannot fail, so the refusal surfaces from the next member or at the
+    /// end of the encode.
+    refused_at: Option<i64>,
 }
+
+/// Go's limit on nesting, past which encoding fails as decoding does.
+const MAX_NESTING_DEPTH: usize = 10000;
 
 impl Default for Serializer {
     fn default() -> Self {
@@ -146,6 +156,8 @@ impl Serializer {
             legacy_stringify: true,
             duration_nano: true,
             base: 0,
+            depth: 0,
+            refused_at: None,
         }
     }
     /// Applies the settings of `options` that change encoding.
@@ -161,7 +173,30 @@ impl Serializer {
         Serializer {
             out: Vec::new(),
             base: at,
+            refused_at: None,
             ..*self
+        }
+    }
+    /// Opens an array or object: fails past Go's nesting limit or once the
+    /// encode has used the thread's stack budget.
+    fn open(&mut self) -> Result<Frame, Error> {
+        match Frame::enter() {
+            Some(frame) if self.depth < MAX_NESTING_DEPTH => {
+                self.depth += 1;
+                Ok(frame)
+            }
+            _ => Err(max_depth_error((self.base + self.out.len()) as i64 + 1)),
+        }
+    }
+    fn close(&mut self, frame: Frame) {
+        self.depth -= 1;
+        drop(frame);
+    }
+    /// The output, or the error of an object refused for its depth.
+    fn finish(self) -> Result<Vec<u8>, Error> {
+        match self.refused_at {
+            Some(offset) => Err(max_depth_error(offset)),
+            None => Ok(self.out),
         }
     }
     pub fn escape_html(&self) -> bool {
@@ -233,6 +268,7 @@ impl Serializer {
             Value::Number(n) => self.write_number(n, false)?,
             Value::String(s) => self.write_string(s, false),
             Value::Array(items) => {
+                let frame = self.open()?;
                 self.out.push(b'[');
                 for (i, item) in items.iter().enumerate() {
                     if i > 0 {
@@ -241,8 +277,10 @@ impl Serializer {
                     self.write_value(item)?;
                 }
                 self.out.push(b']');
+                self.close(frame);
             }
             Value::Object(members) => {
+                let frame = self.open()?;
                 self.out.push(b'{');
                 for (i, (k, item)) in members.iter().enumerate() {
                     if i > 0 {
@@ -253,6 +291,7 @@ impl Serializer {
                     self.write_value(item)?;
                 }
                 self.out.push(b'}');
+                self.close(frame);
             }
         }
         Ok(())
@@ -279,9 +318,18 @@ impl Serializer {
     }
     /// Starts a JSON object.
     pub fn object(&mut self) -> ObjectWriter<'_> {
+        let frame = match self.open() {
+            Ok(frame) => Some(frame),
+            Err(_) => {
+                let at = (self.base + self.out.len()) as i64 + 1;
+                self.refused_at.get_or_insert(at);
+                None
+            }
+        };
         ObjectWriter {
             s: self,
             first: true,
+            frame,
         }
     }
     /// Writes the elements of a sequence as a JSON array.
@@ -290,6 +338,7 @@ impl Serializer {
         T: Serialize + ?Sized + 'a,
         I: IntoIterator<Item = &'a T>,
     {
+        let frame = self.open()?;
         self.out.push(b'[');
         for (i, item) in items.into_iter().enumerate() {
             if i > 0 {
@@ -298,6 +347,7 @@ impl Serializer {
             item.serialize(self)?;
         }
         self.out.push(b']');
+        self.close(frame);
         Ok(())
     }
 }
@@ -306,9 +356,25 @@ impl Serializer {
 pub struct ObjectWriter<'a> {
     s: &'a mut Serializer,
     first: bool,
+    /// `None` when the object was refused for its depth.
+    frame: Option<Frame>,
+}
+
+impl Drop for ObjectWriter<'_> {
+    fn drop(&mut self) {
+        if let Some(frame) = self.frame.take() {
+            self.s.close(frame);
+        }
+    }
 }
 
 impl ObjectWriter<'_> {
+    fn refused(&self) -> Result<(), Error> {
+        match (&self.frame, self.s.refused_at) {
+            (None, Some(offset)) => Err(max_depth_error(offset)),
+            _ => Ok(()),
+        }
+    }
     fn separator(&mut self) {
         self.s.out.push(if self.first { b'{' } else { b',' });
         self.first = false;
@@ -316,6 +382,7 @@ impl ObjectWriter<'_> {
     /// Writes a struct field, honouring its `omitempty`, `omitzero` and
     /// `string` options.
     pub fn field<T: Serialize + ?Sized>(&mut self, f: &Field, v: &T) -> Result<(), Error> {
+        self.refused()?;
         if f.omit_zero && v.is_zero_value() {
             return Ok(());
         }
@@ -350,6 +417,9 @@ impl ObjectWriter<'_> {
                 tmp.out.push(b'"');
             }
         }
+        if let Some(offset) = tmp.refused_at {
+            return Err(max_depth_error(offset));
+        }
         if f.omit_empty
             && !legacy_omit
             && matches!(tmp.out.as_slice(), b"null" | b"\"\"" | b"[]" | b"{}")
@@ -363,6 +433,7 @@ impl ObjectWriter<'_> {
     }
     /// Writes a member with an arbitrary key (as for maps).
     pub fn member<T: Serialize + ?Sized>(&mut self, key: &str, v: &T) -> Result<(), Error> {
+        self.refused()?;
         self.separator();
         self.s.write_string(key, false);
         self.s.out.push(b':');
@@ -547,7 +618,7 @@ pub(crate) fn marshal_with<T: Serialize + ?Sized>(
 ) -> Result<Vec<u8>, Error> {
     let mut s = Serializer::new(escape_html);
     v.serialize(&mut s)?;
-    Ok(s.into_bytes())
+    s.finish()
 }
 
 /// Like [`marshal`], with options changing v1 behaviour, as in
@@ -559,7 +630,7 @@ pub fn marshal_with_options<T: Serialize + ?Sized>(
     let mut s = Serializer::new(true);
     s.set_options(options);
     v.serialize(&mut s)?;
-    Ok(s.into_bytes())
+    s.finish()
 }
 
 /// Like [`marshal`], but applies [`indent`](super::indent()) to the output.
@@ -1058,4 +1129,10 @@ impl Serialize for crate::time::Duration {
     fn is_json_number(&self) -> bool {
         true
     }
+}
+
+/// Go's error for nesting past its limit: a `SyntaxError` whose offset is
+/// just past the opening bracket of the level that is too deep.
+fn max_depth_error(offset: i64) -> Error {
+    Error::SyntaxError(SyntaxError::new("exceeded max depth", offset))
 }

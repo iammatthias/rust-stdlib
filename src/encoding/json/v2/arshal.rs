@@ -191,6 +191,9 @@ pub trait UnmarshalFrom: Any + Sized {
 /// Marshals `v` to `enc`: through the user's [`Marshalers`](super::Marshalers)
 /// for its type if there are any, then through the type itself.
 pub fn marshal_value<T: MarshalTo>(enc: &mut Encoder<'_>, v: &T) -> Result<(), Error> {
+    let Some(_frame) = Frame::enter() else {
+        return Err(enc.s.max_depth_error());
+    };
     if let Some(ms) = enc.s.opts.marshalers.clone() {
         for f in ms.lookup(TypeId::of::<T>()) {
             match f(enc, v as &dyn Any) {

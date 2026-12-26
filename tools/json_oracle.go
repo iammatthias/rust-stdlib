@@ -161,6 +161,24 @@ func main() {
 			} else {
 				res = marshalAny(v, true)
 			}
+		case "nest":
+			// nest <levels> <shape>: Marshal of a value nested that deep.
+			n := 0
+			fmt.Sscan(f[1], &n)
+			var v any
+			for i := 0; i < n; i++ {
+				switch {
+				case f[2] == "a" || (f[2] == "m" && i%2 == 0):
+					v = []any{v}
+				default:
+					v = map[string]any{"k": v}
+				}
+			}
+			if b, err := json.Marshal(v); err != nil {
+				res = fail(err)
+			} else {
+				res = ok(b)
+			}
 		case "tokens":
 			// tokens <chunk> <usenumber> <hex>
 			chunk := 0

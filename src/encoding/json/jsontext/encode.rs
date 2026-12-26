@@ -13,6 +13,7 @@ use super::token::{
 };
 use super::value::{must_reorder_objects, Value};
 use super::wire;
+use crate::encoding::json::stack::Frame;
 
 /// The state of an [`Encoder`] (Go's `encoderState`); the v2 package drives
 /// it directly.
@@ -310,6 +311,13 @@ impl<'w> EncoderState<'w> {
         }
         self.state.names.clear_last();
         name
+    }
+
+    /// The "exceeded max depth" error for a value about to be written, once
+    /// the encode has used its stack budget.
+    pub(crate) fn max_depth_error(&mut self) -> Error {
+        let pos = self.buf.len();
+        self.wrap_syntactic_error(Error::MaxDepth, pos, 1)
     }
 
     /// `wrapSyntacticError`.
@@ -716,7 +724,9 @@ impl<'w> EncoderState<'w> {
     ) -> (usize, Option<Error>) {
         if src.is_empty() || src[0] != b'{' {
             panic!("BUG: reformatObject must be called with a buffer that starts with '{{'");
-        } else if depth == MAX_NESTING_DEPTH + 1 {
+        }
+        let frame = Frame::enter();
+        if depth == MAX_NESTING_DEPTH + 1 || frame.is_none() {
             return (0, Some(Error::MaxDepth));
         }
         dst.push(b'{');
@@ -847,7 +857,9 @@ impl<'w> EncoderState<'w> {
     ) -> (usize, Option<Error>) {
         if src.is_empty() || src[0] != b'[' {
             panic!("BUG: reformatArray must be called with a buffer that starts with '['");
-        } else if depth == MAX_NESTING_DEPTH + 1 {
+        }
+        let frame = Frame::enter();
+        if depth == MAX_NESTING_DEPTH + 1 || frame.is_none() {
             return (0, Some(Error::MaxDepth));
         }
         dst.push(b'[');

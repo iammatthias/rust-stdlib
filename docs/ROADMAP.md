@@ -42,14 +42,19 @@ the crate graph.
   `SysProcAttr` fields (namespaces, credentials, cgroups, ptrace) run on
   linux/x86_64 only. darwin/amd64 has run only under Rosetta 2 on an arm64
   Mac, where its tables, Statfs/Getrusage and the sys tests match Go.
-- **Recursive decoding.** Go's decoders recurse once per nesting level on a
-  goroutine stack that grows on demand. Rust's thread stack is fixed, so
-  `encoding/json` (v1, v2 and jsontext's `ReadValue`) and `encoding/xml` stop
-  at a stack budget, with Go's "exceeded max depth" error, instead of
-  overflowing, and `encoding/asn1` caps nesting at 256 levels. With the default budget JSON decodes about
-  1000 to 2250 levels in release, not Go's 10000; a thread with a larger stack
-  raises the budget (`json::set_max_decode_stack`,
-  `xml::Decoder::max_unmarshal_stack`).
+- **Recursive decoding and encoding.** Go's decoders and encoders recurse
+  once per nesting level on a goroutine stack that grows on demand. Rust's
+  thread stack is fixed, so `encoding/json` (v1, v2 and jsontext's
+  `ReadValue` and `WriteValue`, decoding and encoding) and `encoding/xml`
+  stop at a stack budget, with Go's "exceeded max depth" error, instead of
+  overflowing, and `encoding/asn1` caps nesting at 256 levels. With the
+  default budget JSON decodes about 1000 to 2250 levels in release, not Go's
+  10000. Encoding takes more stack per level, so v2 `marshal` encodes only
+  about 340 to 400 levels in release (70 to 80 in debug), and a value decoded
+  near the budget can be refused when encoded again. A thread with a larger
+  stack raises the budget (`json::set_max_decode_stack`, shared by decoding
+  and encoding; `xml::Decoder::max_unmarshal_stack`). Encoding without
+  recursion, so that whatever decodes can be written back, is planned.
 - **Timing-sensitive checks.** Some differentials depend on scheduling or host
   state (macOS socket buffer autotuning, VM network interfaces, clocks). They
   resample or wait on events, which makes failures rare rather than

@@ -302,6 +302,201 @@ fn deep_nesting_is_an_error_not_an_abort() {
     });
 }
 
+/// The deepest `nested` document `accepts` takes, found by bisection
+/// between 1 and Go's limit.
+fn deepest_accepted(object: bool, accepts: impl Fn(&[u8]) -> bool) -> usize {
+    let (mut ok, mut bad) = (1, 10001);
+    while bad - ok > 1 {
+        let mid = (ok + bad) / 2;
+        if accepts(&nested(mid, object)) {
+            ok = mid;
+        } else {
+            bad = mid;
+        }
+    }
+    ok
+}
+
+/// A value as deep as the decoder accepts on a default 2 MiB thread can be
+/// cloned, compared, encoded and dropped on that thread; encoding refuses
+/// with "exceeded max depth" rather than overflowing the stack.
+#[test]
+fn values_the_decoder_accepts_survive_encoding() {
+    fn encoded_or_refused(what: &str, r: Result<Vec<u8>, String>, doc: &[u8]) {
+        match r {
+            Ok(out) => assert_eq!(out, doc, "{what} round trip"),
+            Err(e) => assert!(e.contains("exceeded max depth"), "{what}: {e}"),
+        }
+    }
+    on_stack(2 << 20, || {
+        for object in [false, true] {
+            let n = deepest_accepted(object, |d| {
+                let mut any = json::v2::Any::Null;
+                json::v2::unmarshal(d, &mut any, &[]).is_ok()
+            });
+            let doc = nested(n, object);
+            let mut any = json::v2::Any::Null;
+            json::v2::unmarshal(&doc, &mut any, &[]).unwrap();
+            assert!(any.clone() == any);
+            let r = json::v2::marshal(&any, &[]).map_err(|e| e.to_string());
+            encoded_or_refused("v2 marshal any", r, &doc);
+            drop(any);
+
+            let n = deepest_accepted(object, |d| unmarshal::<Value>(d).is_ok());
+            let doc = nested(n, object);
+            let v = unmarshal::<Value>(&doc).unwrap();
+            assert!(v.clone() == v);
+            assert_eq!(marshal(&v).unwrap(), doc, "v1 marshal round trip");
+            drop(v);
+
+            let doc = nested(10000, object);
+            let mut out = Vec::new();
+            let r = json::jsontext::Encoder::new(&mut out, &[])
+                .write_value(&json::jsontext::Value::from(&doc[..]))
+                .map_err(|e| e.to_string());
+            let r = r.map(|()| out.trim_ascii_end().to_vec());
+            encoded_or_refused("jsontext write_value", r, &doc);
+        }
+    });
+}
+
+/// A chain of arrays or objects encoded through `Serializer::write_array`
+/// and `ObjectWriter::member`, as derived and hand-written types are.
+struct Chain {
+    child: Option<Box<Chain>>,
+    object: bool,
+}
+
+impl Chain {
+    fn new(levels: usize, object: bool) -> Chain {
+        let mut c = Chain {
+            child: None,
+            object,
+        };
+        for _ in 1..levels {
+            c = Chain {
+                child: Some(Box::new(c)),
+                object,
+            };
+        }
+        c
+    }
+}
+
+impl Drop for Chain {
+    fn drop(&mut self) {
+        let mut next = self.child.take();
+        while let Some(mut c) = next {
+            next = c.child.take();
+        }
+    }
+}
+
+impl json::Serialize for Chain {
+    fn to_json(&self) -> Result<Value, Error> {
+        json::serialize_to_value(self)
+    }
+    fn serialize(&self, s: &mut Serializer) -> Result<(), Error> {
+        if !self.object {
+            return s.write_array(self.child.as_deref());
+        }
+        let mut o = s.object();
+        if let Some(c) = &self.child {
+            o.member("a", c.as_ref())?;
+        }
+        o.finish();
+        Ok(())
+    }
+}
+
+fn assert_max_depth<T: std::fmt::Debug>(what: &str, r: Result<T, Error>, offset: Option<i64>) {
+    match r {
+        Err(Error::SyntaxError(e)) => {
+            assert_eq!(e.to_string(), "exceeded max depth", "{what}");
+            if let Some(offset) = offset {
+                assert_eq!(e.offset, offset, "{what} offset");
+            }
+        }
+        other => panic!("{what}: {other:?}"),
+    }
+}
+
+/// Go 1.27's Marshal allows 10000 levels and fails past them with a
+/// SyntaxError just past the opening bracket of level 10001 (offsets from
+/// the Go oracle: 10001 for arrays, 50001 for `{"a":` objects and structs).
+#[test]
+fn marshal_max_depth_with_a_large_stack() {
+    on_stack(512 << 20, || {
+        json::set_max_decode_stack(500 << 20);
+        for (object, offset) in [(false, 10001), (true, 50001)] {
+            let v = unmarshal::<Value>(&nested(10000, object)).unwrap();
+            assert_eq!(
+                marshal(&v).unwrap(),
+                nested(10000, object),
+                "v1 Value 10000"
+            );
+            let deeper = if object {
+                Value::object([("a", v)])
+            } else {
+                Value::Array(vec![v])
+            };
+            assert_max_depth("v1 Value 10001", marshal(&deeper), Some(offset));
+            assert!(
+                marshal(&Chain::new(10000, object)).is_ok(),
+                "v1 chain 10000"
+            );
+            assert_max_depth(
+                "v1 chain 10001",
+                marshal(&Chain::new(10001, object)),
+                Some(offset),
+            );
+
+            let mut any = json::v2::Any::Null;
+            json::v2::unmarshal(&nested(10000, object), &mut any, &[]).unwrap();
+            assert_eq!(json::v2::marshal(&any, &[]).unwrap(), nested(10000, object));
+            let any = if object {
+                json::v2::Any::Object(BTreeMap::from([("a".to_string(), any)]))
+            } else {
+                json::v2::Any::Array(vec![any])
+            };
+            let e = json::v2::marshal(&any, &[]).unwrap_err().to_string();
+            assert!(e.contains("exceeded max depth"), "v2 10001: {e}");
+        }
+    });
+}
+
+/// Each recursive encoder stops at the thread's stack budget: with a small
+/// budget on a large stack, 3000 levels are refused rather than encoded.
+#[test]
+fn encoders_stop_at_the_stack_budget() {
+    on_stack(256 << 20, || {
+        for object in [false, true] {
+            let doc = nested(3000, object);
+            json::set_max_decode_stack(200 << 20);
+            let v = unmarshal::<Value>(&doc).unwrap();
+            let mut any = json::v2::Any::Null;
+            json::v2::unmarshal(&doc, &mut any, &[]).unwrap();
+            let chain = Chain::new(3000, object);
+
+            json::set_max_decode_stack(64 << 10);
+            assert_max_depth("v1 Value", marshal(&v), None);
+            assert_max_depth("v1 chain", marshal(&chain), None);
+            let e = json::v2::marshal(&any, &[]).unwrap_err().to_string();
+            assert!(e.contains("exceeded max depth"), "v2 any: {e}");
+            let mut out = Vec::new();
+            let e = json::jsontext::Encoder::new(&mut out, &[])
+                .write_value(&json::jsontext::Value::from(&doc[..]))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                e.contains("exceeded max depth"),
+                "jsontext write_value: {e}"
+            );
+            json::set_max_decode_stack(1 << 20);
+        }
+    });
+}
+
 /// Go's TestUnmarshalMaxDepth: 10000 levels decode and 10001 do not, on a
 /// stack, and with a budget, big enough for the recursion.
 #[test]
